@@ -1,0 +1,47 @@
+# Course material and papers (cited in README, not redistributed)
+*.pdf
+
+# Reference files without a licence (kept locally only)
+rtl/third_party/axis-systolic-array/sys/
+
+# Empty / scratch diagrams and draw.io backups
+SIMD improved.drawio
+*.bkp
+*.dtmp
+.$*
+
+# Vivado / Vitis
+.Xil/
+*.jou
+*.log
+*.str
+*.cache/
+*.runs/
+*.sim/
+*.hw/
+*.ip_user_files/
+*.gen/
+*.srcs/**/ip/*/sim/
+vivado*.backup.*
+_ide/
+.metadata/
+
+# Simulation
+*.vcd
+*.fst
+*.wdb
+obj_dir/
+work/
+transcript
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+.vscode/
