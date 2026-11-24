@@ -1,0 +1,824 @@
+I read your diagram, the project brief (ADS Project 2026.pdf) and the IP files. Your lecturer is right on both points. The brief also shows a bigger gap that his two comments are hinting at.
+
+The main problem: the brief asks for a processor, but you designed a fixed accelerator
+
+The brief asks for a SIMD processor with its own instruction set (ISA) and an instruction memory that the ARM fills with a program. It has to do vector add/subtract, scaling, element-wise multiply, dot product, cross product, transpose, matrix-vector and matrix-matrix work. The demo should be something like an LMS filter. Grading gives 30% to architecture and scalability, and the ISA is part of that.
+
+Your design can only do one thing: Y = K·X + A. There's no instruction memory and no instructions. So the change isn't about removing a few boxes. The SIMD lanes need to become small general-purpose units that do whatever the current instruction says.
+
+Lecturer point 1: "Remove the accumulator"
+
+Adding A is just a matrix addition, and your processor has to support matrix addition anyway. So you don't need special hardware for the bias:
+
+Load A into on-chip memory like any other matrix, then run a normal VADD instruction.
+For multiplication, keep the running sum inside each lane. A VMAC instruction (multiply-accumulate: vd = vd + va × vb) writes the result back into a register. The register is the accumulator.
+
+This removes five blocks: Accumulator, FIFO A, ADPT A, DMA A and HP2.
+
+Lecturer point 2: "DMA controller" vs "DMA"
+
+He is right here too. Alex's axi_dma_rd / axi_dma_wr are already complete DMAs with their own control logic. You give one an address and a length, and it does the whole memory transfer by itself.
+
+What you called the "DMA controller" is really a tiling loop: it decides which addresses to hand to the DMA next. That's a real job, but in a processor it belongs to the program, not to a separate block. Your 256×256 example is exactly the kind of loop a program should run: load a tile, compute, store, repeat.
+
+Your own reference code supports his view. In sys/dma_controller.sv, the "DMA controller" is just a register bank. The ARM writes addresses into it, and it passes them straight to the DMAs, so your "Reg Files" and "DMA Controller" boxes are really one block.
+
+One small correction to your explanation: for multiplication you don't just "add 8×8 tiles". In a 256×256 multiply, each 8×8 output tile is the sum of 32 tile-multiplies. Those partial sums have to stay on-chip between tiles. That's another reason to keep them in registers or local memory instead of a one-way stream FIFO.
+
+Suggested answer to him: "I agree. The DMAs will only move data. The tiling loop will run as DMA-load / compute / DMA-store instructions in the SIMD program. As a first step, the ARM driver can run that loop instead."
+
+Other corrections
+DSP count: the Zynq-7010 has 80 DSP48E1 slices, not 60. 60 is the number of BRAM blocks.
+Four HP ports aren't needed, and they aren't fully separate. HP0 and HP1 share one port into the DDR controller, and HP2 and HP3 share another. AXI reads and writes already run in parallel on one port. One HP port at 64 bits and 100 MHz gives about 800 MB/s each way, which is far more than 8 lanes need.
+Skid buffers before the BRAMs aren't needed. A BRAM can accept a write every cycle, so it never pushes back.
+The diagram and the text disagree. The diagram shows ADPT K and ADPT X, but your text says they aren't needed.
+Alex's DMA only copies one continuous block per request. An 8×8 tile of a 256×256 matrix is 8 separate short rows, which means 8 tiny transfers and slow memory access. Have the ARM store matrices tile-by-tile in DDR, so each tile is one continuous block.
+Your IP files are a modified version of Alex's code. They use rstn and a packed descriptor bus, so don't mix them with files from Alex's original repo. The ext folder also doesn't have axis_fifo, axis_register or axi_ram (you'll want axi_ram for simulation).
+Data width: INT8 is too coarse for LMS/RLS, because the filter weights and step size need fractions. Consider 16-bit fixed-point (Q1.15) with 32-bit accumulation. That still uses one DSP per lane, since each DSP multiplies 25×18 bits. Make the width a parameter.
+Revised architecture
+ARM (PS) ──M_AXI_GP0──► AXI-Lite ─┬─► Control/Status regs (START, DONE, IRQ, DDR base addrs)
+                                  └─► Instruction Memory (BRAM)
+                                            │
+                                            ▼
+                     Control Unit (fetch → decode → issue, loop counters, stalls)
+                        │                │                     │ descriptors
+                        ▼                ▼                     ▼
+                   Scalar regs   Vector Register File   axi_dma_rd / axi_dma_wr ◄─► S_AXI_HP0 ◄─► DDR
+                                     ▲     │                   │
+                                     │     ▼                   ▼
+                               PE0  PE1 … PE7  ◄──────►  Local Data Memory (one BRAM bank per lane)
+                           (add/sub/mul/MAC, 1 DSP each)
+                                     │
+                              Reduction tree (only for VDOT)
+                     Control Unit ── HALT / error ──► IRQ_F2P
+
+Your ping-pong idea still works, but now in software. The program starts a DMA load into buffer B, computes on buffer A, then waits for the DMA to finish (DMA_WAIT).
+
+A starting ISA
+
+Use fixed 32-bit instructions: opcode | vd | va | vb | immediate/address.
+
+Group	Instructions
+Memory	VLD, VST, VLDS (strided load, used for transpose)
+Vector math	VADD, VSUB, VMUL, VSMUL (scalar × vector), VMAC, VSMAC (vd += scalar × va)
+Across lanes	VDOT (uses the reduction tree), VBCAST, VPERM (lane rotate, used for cross product)
+Scalar / control	SADD, SSUB, SMUL, SLI, LOOP, BNZ, HALT (raises the IRQ)
+DMA	DMA_RD, DMA_WR, DMA_WAIT
+
+Example: one row of Y = K·X + A is 8 × VSMAC (K[i][k] × row k of X) plus 1 × VADD (row i of A). That's 64 cycles for 8×8, the same speed as your current design, without a special accumulator or a reduction tree.
+
+Plan (about 6 weeks)
+Week 1: freeze the design on paper. Write a 1–2 page ISA spec (instructions, encoding, register map, memory map) and redraw the diagram. Get the lecturer to approve it before writing any RTL. Build a Python golden model: a simple instruction simulator plus an assembler.
+Week 2: datapath RTL. Build the PE, vector register file, local memory banks and reduction tree. Make N and data width parameters. Unit-test each block against the Python model.
+Week 3: control unit and DMA. Build fetch/decode/loop and hook the control unit up to Alex's DMAs. Then run a full-system simulation with an AXI RAM model: vector add, dot product, 8×8 matmul.
+Week 4: Vivado on the Zybo. Build the block design (PS7, SmartConnect, HP0, IRQ), meet timing at 100 MHz, and record resource use.
+Week 5: C driver on bare metal. It loads the program, flushes/invalidates the cache, starts the processor and handles the interrupt. Demos: a tiled 256×256 matmul, plus an LMS filter compared against ARM-only code.
+Week 6: tune and report. Add pipelining and timing fixes, and measure speed vs resources for N = 2, 4, 8, 16. The brief marks this trade-off directly.
+
+If you're in a group of 4–5, one split that works is: ISA + golden model, datapath, control unit + DMA, Vivado + C driver, and verification.
+
+I can draw the revised diagram as a .drawio file in your folder, or draft the ISA spec and the Python simulator next.
+
+Can you give me the speeches for these two slides
+
+One small fix on the first slide before you present: NOP is listed there, but the LMS program doesn't use it. Either remove it, or leave it unbolded and don't mention it. The bold instructions add up to exactly 16, which matches what you'll say.
+
+Slide 1: Instruction set used by LMS noise cancellation
+
+(About 45–60 seconds)
+
+"Our ISA has 41 instructions, but the LMS noise canceller only needs 16 of them. This slide shows which ones, grouped by type.
+
+From the system and scalar group, we use the bookkeeping instructions. SLI and SADD set up addresses and sizes. SLD and SST read and write one sample at a time from Local Data Memory. SSUB and SMUL calculate the error and the step size. HALT ends the program and interrupts the ARM.
+
+From control, we only need LOOP. It repeats the filter for every sample with no branch cost.
+
+From vector arithmetic, we use four. VBCAST clears the weights at the start. VSLIDE shifts the delay line. VSMUL and VADD update all 8 weights at once.
+
+From reduction, VDOT calculates the filter output: 8 multiplies in the PEs, then the adder tree adds them into one number.
+
+And from DMA, DMARD brings the samples from DDR3, DMAWR sends the cleaned signal back, and DMAWAIT makes sure each transfer has finished before we use the data.
+
+The other 25 instructions are still important. They cover the other operations in the project brief, such as matrix multiply, transpose and cross product. But for this application, these 16 are enough."
+
+Slide 2: Mapping LMS onto the ISA, one sample
+
+(About 1.5–2 minutes)
+
+"This slide shows how one sample of the LMS algorithm becomes 9 instructions. These 9 instructions run inside a hardware loop, once for every sample.
+
+Before the loop starts, two things are kept in vector registers for the whole run. v1 holds the 8 filter weights, and v2 holds the delay line, which is the last 8 reference noise samples. So the filter never has to reload them from memory.
+
+Step 1: SLD reads the new reference noise sample u(n) from Local Data Memory into scalar register s10. The plus sign means the address moves forward by one automatically, ready for the next sample.
+
+Step 2: VSLIDE pushes u(n) into lane 0 of v2. Every older sample moves up one lane, and the oldest one drops out. In one instruction, the delay line is updated.
+
+Step 3: this is the filter itself. VDOT multiplies the 8 weights by the 8 samples, all 8 multiplies at the same time in the 8 PEs. Then the reduction adder tree adds them into one number, y(n), the estimate of the noise. It goes into scalar register s11.
+
+Step 4: SLD reads d(n), the noisy input signal, into s12.
+
+Step 5: SSUB subtracts the noise estimate: e(n) = d(n) minus y(n). This is done in the Scalar ALU. e(n) is both our cleaned output and the error used to adapt the filter.
+
+Step 6: SST saves e(n) back into Local Data Memory, so the DMA can later send it to DDR3.
+
+Steps 7 to 9 update the weights. SMUL multiplies the error by the step size 2μ, giving g. VSMUL sends g to all 8 lanes and multiplies it with the delay line. VADD adds the result to the weights, so all 8 weights are updated in one instruction.
+
+So the slow part of LMS (8 multiplies for the filter and 8 multiply-adds for the update) is done in parallel by the PEs. Only the single-number steps use the scalar side. That's how 33 operations per sample become 9 instructions."
+
+If you get questions:
+
+"Why are steps 5 and 7 scalar, not vector?"
+
+"The error e(n) and the step g are single numbers, not vectors, so the Scalar ALU handles them. Then VSMUL sends g to all 8 lanes."
+
+"What if the filter has more than 8 taps?"
+
+"The weights would use 2 to 4 vector registers. The filter output would use VMAC and VRSUM instead of VDOT. The delay line would need one extra instruction to move a lane into a scalar register, which we've listed as a planned addition."
+
+"How fast is it?"
+
+"Our current estimate is 20 to 25 clock cycles per sample in the first version, about 4 million samples per second at 100 MHz. Audio needs only 48,000. We'll measure the real number with the CYCLES register."
+
+what is RF in that slide
+
+RF stands for Register File.
+
+Scalar RF = Scalar Register File: the block holding the 16 scalar registers, s0–s15. Each one holds one number.
+Vector RF = Vector Register File: the block holding the 16 vector registers, v0–v15. Each one holds 8 elements.
+
+Both are block names from your architecture diagram, shortened so the table fits on the slide.
+
+Your audience may not know the abbreviation, so add a small note at the bottom of the slide: "RF = Register File". Or say it once out loud when you reach step 1: "RF means register file."
+
+"VDOT s11, v1, v2, 15"
+what is 15
+
+The 15 is the shift amount (sh). After adding up the 8 products, VDOT shifts the answer right by 15 bits, which is the same as dividing by 32,768. This puts the result back on the right scale for our Q1.15 fraction numbers.
+
+Why the shift is needed
+
+In Q1.15, a fraction is stored as a whole number multiplied by 32,768:
+
+Real value	Stored as
+0.5	16,384
+0.25	8,192
+
+When you multiply two stored numbers, the scale factor gets multiplied too. The product comes out 32,768 × 32,768 times the real value, which is 32,768 times too big for our format. Dividing by 32,768 (shifting right by 15) fixes it.
+
+Example
+
+Take two lanes, with all the other lanes 0:
+
+w = [0.5, 0.25, 0, …]
+x = [0.5, 0.5, 0, …]
+
+The real answer is 0.5×0.5 + 0.25×0.5 = 0.375.
+
+Lane 0:  16,384 × 16,384 = 268,435,456
+Lane 1:   8,192 × 16,384 = 134,217,728
+Adder tree sum           = 402,653,184
+
+Shift right 15 (÷ 32,768) = 12,288
+12,288 ÷ 32,768           = 0.375   ✓
+
+Without the shift, s11 would hold 402,653,184, a number on the wrong scale.
+
+Good to know
+The shift amount sits in the sh field, bits [9:5] of the R-format instruction.
+Use sh = 15 for Q1.15 fractions, which is what LMS uses. Use sh = 0 for plain whole numbers (no shift).
+The same field appears in VMUL, VSMUL, SMUL, VRDACC and VRSUM. That's why steps 7 and 8 in your slide also end in 15.
+
+One line for your talk: "The 15 is the shift that converts the multiply result back to our Q1.15 fixed-point format."
+
+I have forgot the our application can you remember me this slide with our application
+
+The application: adaptive noise cancellation
+
+The real-world picture: someone is speaking in a noisy place, like a factory or a car. We use two microphones:
+
+Microphone	What it picks up	Signal name
+Mic 1, near the speaker	Speech plus noise	d(n) = s(n) + noise
+Mic 2, away from the speaker	Only the noise (the reference)	u(n)
+
+The goal: remove the noise from d(n) and keep only the speech s(n).
+
+Why not just subtract u(n) from d(n)? The noise reaches the two microphones differently: delayed, weaker, slightly changed. So u(n) is related to the noise in d(n), but not identical to it.
+
+The solution: an adaptive filter with 8 weights, w₀…w₇, learns how to reshape u(n) so it looks like the noise inside d(n).
+
+d(n) = speech + noise ───────────────►(+)──► e(n) = clean speech  (our output)
+                                       ▲ −
+u(n) = noise only ──► [ filter w ] ──► y(n) = estimated noise
+                          ▲                │
+                          └── LMS adjusts w using e(n)
+y(n) = the filter's guess of the noise.
+e(n) = d(n) − y(n) = what's left after removing the guessed noise, which is the clean speech.
+LMS (Least Mean Squares) adjusts the weights a little after every sample, so the guess gets better over time. μ (mu) is the step size: how big each adjustment is.
+Delay line x(n) = the last 8 samples of u(n): [u(n), u(n−1), …, u(n−7)]. The filter needs them because the noise reaching Mic 1 is a mix of recent noise samples.
+Your slide with the story attached
+
+For every new sample, the processor does this:
+
+Step	Instruction	What it means in the story
+1	SLD s10, [s5]+	Take the new sample from Mic 2 (noise only), u(n).
+2	VSLIDE v2, v2, s10	Add it to the memory of the last 8 noise samples (delay line in v2). The oldest one drops out.
+3	VDOT s11, v1, v2, 15	Guess the noise that reached Mic 1: y(n) = weights × recent noise samples. All 8 multiplies run at once in the 8 PEs, then the adder tree adds them.
+4	SLD s12, [s6]+	Take the new sample from Mic 1 (speech + noise), d(n).
+5	SSUB s12, s12, s11	Remove the guessed noise: e(n) = d(n) − y(n). This is the clean speech sample.
+6	SST s12, [s7]+	Save the clean speech sample. Later it goes back to the ARM through DMA.
+7	SMUL s14, s12, s13, 15	Work out how much to correct the filter: g = 2μ × e(n).
+8	VSMUL v3, v2, s14, 15	Work out the correction for each of the 8 weights: g × recent noise samples.
+9	VADD v1, v1, v3	Update all 8 weights at once, so the next noise guess is better.
+
+Then the loop repeats for the next sample.
+
+One line to open the slide:
+
+"Mic 1 hears speech plus noise, and Mic 2 hears only the noise. For every sample, our processor guesses the noise from Mic 2, subtracts it from Mic 1 to get clean speech, then improves the guess, all in 9 instructions."
+
+Can you draw the internal of a one processing element  (the connections including the data path signals and control signals, modules)
+
+I've drawn the inside of one PE in draw.io. It's saved in your folder as diagrams/PE_Internals.drawio, in the same dark style as your main diagram. I checked the layout with a rough preview; open it in draw.io to see the real thing.
+
+How to read it: white lines are data (bit widths in brackets), orange dashed lines are control signals from the Control Unit, and the blue dashed box is the part that fits inside one DSP48E1 slice. Grey dashed boxes are outside the PE and shared by all 8 lanes. All 8 PEs are identical and get the same control signals at the same time; only their data is different.
+
+The modules inside one PE, left to right
+Module	Pipeline stage	What it does
+B mux	ID	Picks the second operand: vb[i] (normal), vb[c] (for VEMAC), or the scalar sent to all lanes (for VS… instructions)
+A1, B1 registers	start of EX1	Hold the two operands for one clock
+Multiplier (16 × 16, signed)	EX1	Multiplies a × b, giving a 32-bit product
+M register	end of EX1	Holds the product
+A2, B2 registers	end of EX1	Hold a and b again, so add and subtract instructions stay in step with multiply instructions
+Z mux and X mux	EX2	Choose the two values the ALU adds
+ALU (48-bit)	EX2	Computes P = Z + X or P = Z − X
+P register (= accumulator acc[i])	end of EX2	Holds the 48-bit result. For MAC instructions it feeds back into the Z mux, so the running sum grows by one product every clock
+Round & shift	WB	Shifts right by sh with rounding (sh = 15 for Q1.15)
+Saturate	WB	Clamps the result to 16 bits and raises the sat flag if it had to
+R mux	WB	Picks the arithmetic result, or the shuffled data (VSLIDE / VPERM / VBCAST)
+WB register	end of WB	Holds the result for writing into the Vector Register File
+
+The multiplier, A1/B1/A2/B2/M registers, X/Z muxes, ALU and P register are all inside one DSP48E1. That's why each lane uses exactly one DSP.
+
+Data signals (in and out of the PE)
+Signal	Width	From → To
+va_i	16	Vector RF read port A (element i of va) → A1
+vb_i	16	Vector RF read port B (element i of vb) → B mux
+vb[c]	16	Lane-select mux (one chosen lane of vb, sent to all PEs) → B mux
+scalar	16	Scalar RF (clamped to 16 bits, sent to all PEs) → B mux
+shuf_i	16	Lane shuffle network → R mux
+P_i	48	P register → reduction adder tree (VDOT / VRSUM)
+vd_i	16	WB register → Vector RF write port (element i of vd)
+sat_i	1	Saturate → STATUS.SAT (OR of all 8 lanes)
+Control signals (from the Control Unit)
+Signal	Goes to	Meaning
+b_sel[1:0]	B mux	0 = vb[i], 1 = vb[c], 2 = scalar
+opmode (z_sel, x_sel)	Z mux, X mux	Z: 0 / a / P (feedback). X: 0 / a×b / b
+alu_sub	ALU	0 = add, 1 = subtract
+p_we	P register	1 = write a new value into P (and so into acc)
+sh[4:0]	Round & shift	Shift amount from the instruction
+res_sel	R mux	0 = arithmetic result, 1 = shuffled data
+ce (not drawn as a line)	All pipeline registers	0 = hold (stall), 1 = move forward
+Control settings for each instruction
+Instruction	b_sel	Z	X	alu_sub	p_we	Result
+VADD	vb[i]	a	b	0	1	a + b
+VSUB	vb[i]	a	b	1	1	a − b
+VSADD	scalar	a	b	0	1	a + scalar
+VMUL	vb[i]	0	a×b	0	1	a × b, then ≫ sh
+VSMUL	scalar	0	a×b	0	1	a × scalar, then ≫ sh
+VMAC	vb[i]	P	a×b	0	1	acc + a × b
+VMAC.Z	vb[i]	0	a×b	0	1	starts a new sum
+VMSU	vb[i]	P	a×b	1	1	acc − a × b
+VSMAC	scalar	P	a×b	0	1	acc + a × scalar
+VEMAC	vb[c]	P	a×b	0	1	acc + a × vb[c]
+VACLR	—	0	0	0	1	acc = 0
+VRDACC	—	—	—	—	0	Reads P out through round/saturate; acc is kept
+VDOT	vb[i]	0	a×b	0	1	P_i = product → reduction tree
+VRSUM	—	—	—	—	0	P_i = acc → reduction tree
+VSLIDE, VPERM, VBCAST	—	—	—	—	0	R mux selects shuf_i; arithmetic is skipped
+One design rule this drawing exposes
+
+The P register does two jobs: it is the accumulator, and it is also the output register for every arithmetic instruction. So VADD, VSUB, VSADD, VMUL, VSMUL and VDOT overwrite the accumulator. A program must read the accumulator out with VRDACC before using those instructions.
+
+All our example programs already follow this rule:
+
+In matrix multiply, VRDACC comes before the VADD that adds the bias.
+The dot product program only uses VLD between VMACs, and loads don't touch the PE.
+LMS doesn't use the accumulator at all.
+
+The ISA spec doesn't state this rule yet, so it should be added. The other choice is a separate 48-bit accumulator register in each PE, which costs 384 extra flip-flops for 8 lanes and makes back-to-back MACs harder. I can add the rule to docs/ISA_Specification.md in your repo if you want to keep this design.
+
+PE Internals
+DRAWIO 
+
+can we generate an fsm to the processing element  prior  to rtl code, to get an behavioral understanding
+
+Yes, but with one correction first: the PE itself doesn't need an FSM. It is a pipeline: a chain of registers and muxes that does whatever the Control Unit's signals say on each clock. It never decides anything by itself, so it has no "states" in the normal FSM sense.
+
+Definitions:
+
+An FSM (finite state machine) is a block that remembers which state it is in and decides its own next state. The Control Unit works this way (running, stalled, waiting for DMA, halted).
+A datapath (like the PE) has no decisions of its own. It just moves and calculates data under control signals.
+
+Two pictures do give a good behavioural understanding of the PE before you write RTL:
+
+A state diagram of the accumulator. The P register is the only thing in the PE that remembers something across instructions.
+A cycle-by-cycle timing table, showing what each PE register holds on each clock.
+1. Accumulator state diagram
+
+The accumulator (P register) is always in one of 3 states:
+
+State	What P holds
+CLEAR	0 (after reset or VACLR)
+SUM	A valid running sum from MAC instructions
+OVERWRITTEN	The result of a non-MAC instruction. Not a sum any more.
+reset
+any MAC (VMAC, VMSU,VSMAC, VEMAC)
+VRDACC / VRSUM (readonly, no change)
+VACLR
+VADD, VSUB, VSADD,VMUL, VSMUL, VDOT
+VADD, VSUB, VSADD,VMUL, VSMUL, VDOT
+MAC with .Z (starts a newsum)
+VACLR
+MAC without .Z (result iswrong)
+CLEAR
+SUM
+OVERWRITTEN
+
+Instructions that don't change the state: loads/stores, VSLIDE, VPERM, VBCAST, all scalar and DMA instructions, and any stall (ce = 0). These don't write the P register.
+
+What this teaches: once the accumulator is OVERWRITTEN, the only safe ways back are VACLR or a .Z MAC. That's the rule from the PE drawing ("read the accumulator with VRDACC before using other vector arithmetic"), shown as a picture. In verification, each arrow becomes a test, and the "result is wrong" arrow becomes a check that warns if a program ever does it.
+
+2. Cycle-by-cycle timing (what each register holds)
+
+Example: 3 back-to-back MACs, then a read-out. This is the start of one row of the matrix multiply.
+
+#	Instruction
+I1	VEMAC.Z v0, v8, 0
+I2	VEMAC v1, v8, 1
+I3	VEMAC v2, v8, 2
+I4	VRDACC v9, 15
+
+Pipeline stages (from the PE drawing):
+
+ID: pick the operands; at the end of the cycle they're loaded into A1/B1.
+EX1: multiply; the product is loaded into M.
+EX2: add in the ALU; the result is loaded into P.
+WB: round, saturate, select; the result is loaded into WB.
+
+Values shown are what each register holds at the end of that clock cycle, for lane i:
+
+Clock	ID	EX1	EX2	WB	A1, B1	M	P (= acc)	WB reg
+1	I1				v0[i], v8[0]	—	0	—
+2	I2	I1			v1[i], v8[1]	p1 = v0[i]·v8[0]	0	—
+3	I3	I2	I1		v2[i], v8[2]	p2 = v1[i]·v8[1]	p1 (.Z: 0 + p1)	—
+4	I4	I3	I2	I1	—	p3 = v2[i]·v8[2]	p1 + p2	—
+5		I4	I3	I2	—	—	p1 + p2 + p3	—
+6			I4	I3	—	—	p1 + p2 + p3 (p_we = 0, kept)	—
+7				I4	—	—	p1 + p2 + p3	round(sum ≫ 15) → v9[i]
+
+What this shows:
+
+A new instruction enters every clock, and 4 instructions are in progress at the same time (cycle 4).
+Back-to-back MACs don't wait. P picks up one new product each clock in cycles 3, 4 and 5, because the sum feeds straight back from P into the ALU.
+VRDACC doesn't change P (p_we = 0). It only sends P through round and saturate into WB, and then into v9.
+A stall (ce = 0) would just repeat a row: every register holds its value for that clock.
+Where the real FSM belongs
+
+The FSM in this processor is in the Control Unit: states such as IDLE → RUN → STALL / DMA_WAIT → HALT / ERROR. That FSM decides when the PE's control signals change. It's the best thing to draw before writing the Control Unit RTL.
+
+I can draw the accumulator state diagram and the timing table in draw.io next to your PE diagram, or draw the Control Unit FSM next.
+
+these parts are not clear can you explain them round and shift then to saturate  then r mux wb   can you explain Vslide VPerm VBcast   for
+
+Your screenshot shows the end of the PE pipeline, the WB (write-back) stage. Its job is to turn the big 48-bit result into one clean 16-bit element and write it into a vector register.
+
+In your edited copy, the shuf_i arrow now cuts diagonally across the Round & shift box, which makes it look as if it goes into that box. It doesn't. It goes straight to the R mux (the lower input), bypassing Round & shift and Saturate. If you route that arrow along the bottom, under the two boxes, the picture matches the design.
+
+Why this stage exists
+
+The P register holds a 48-bit number, but a vector register element is only 16 bits. So the 48-bit number has to be brought back down in two steps (shift, then clamp), then chosen, then stored.
+
+P [47:0] ──► Round & shift ──► Saturate ──► R mux ──► WB register ──► vector register vd, element i
+                                              ▲
+                          shuf_i [15:0] ──────┘   (from the lane shuffle network)
+1. Round & shift
+
+What it does: shifts P right by sh bits, with rounding: (P + 2^(sh−1)) ≫ sh. sh comes from the instruction (15 for Q1.15 fractions, 0 for plain whole numbers).
+
+Why shift? A multiply makes the number 32,768 times too big in Q1.15 (see the VDOT ..., 15 explanation). Shifting right by 15 divides by 32,768 and puts it back on the right scale.
+Why round? A plain shift just chops off the bits that fall out, so the value is always rounded down. Adding half a step first (2^(sh−1)) rounds to the nearest value instead.
+
+Example with sh = 15 (2^14 = 16,384 is "half a step"):
+
+P	Plain chop (P ≫ 15)	With rounding ((P + 16,384) ≫ 15)
+49,152 (= 1.5 steps)	1	2
+40,960 (= 1.25 steps)	1	1
+
+Without rounding, every result is slightly too small, and in a filter that runs millions of times those small errors add up.
+
+2. Saturate
+
+What it does: checks whether the shifted value fits in 16 bits (−32,768 to +32,767). If it doesn't, it clamps it to the nearest limit.
+
+Example: 0.8 + 0.6 = 1.4 in Q1.15
+
+1.4 × 32,768 = 45,875  → too big for 16 bits
+Saturate     → 32,767  (= 0.99997, the largest possible value)
+sat_i = 1    → sets STATUS.SAT
+Why clamp instead of letting it wrap? Wrapping would turn 45,875 into a negative number, a huge error. Clamping keeps the answer as close as possible.
+The sat_i wire: each lane sends its own sat flag. The 8 flags are ORed together into one sticky bit, STATUS.SAT. "Sticky" means it stays 1 until the ARM clears it, so the ARM can see afterwards that a value was clamped somewhere.
+3. R mux (result mux)
+
+What it does: picks which value is written into the vector register. The Control Unit sets the choice with res_sel:
+
+res_sel	Value chosen	Used by
+0	Arithmetic result (from Saturate)	VADD, VMUL, VRDACC, …
+1	shuf_i (from the lane shuffle network)	VSLIDE, VPERM, VBCAST
+
+Why it's needed: VSLIDE, VPERM and VBCAST do no arithmetic. They only copy or move elements between lanes. So they skip the multiplier and ALU completely, and the R mux lets their result into the same write path.
+
+4. WB register (write-back register)
+
+What it does: holds the final 16-bit value for one clock cycle. Then it's written into vector register vd, element i, through the Vector RF write port. The Control Unit gives the register number (vd) and the write-enable.
+
+Why a register here? It's the end of the pipeline. Splitting the work into stages with registers in between means each stage has less logic, so the processor can run at 100 MHz. It also lets the next instruction work in EX2 while this one is being written.
+
+The lane shuffle network: VSLIDE, VPERM, VBCAST
+
+What it is: a block outside the PEs, shared by all 8 lanes. It's the only part of the processor that can move an element from one lane to another. Normally each PE only sees its own lane.
+
+Inputs: all 8 elements of va, all 8 elements of vb (used only by VPERM, as positions), and one scalar.
+Outputs: 8 values, shuf_0 … shuf_7. shuf_i goes to PE i, then through its R mux and WB register into vd[i].
+Hardware: for each lane, one multiplexer that picks from va[0..7] or the scalar.
+VSLIDE vd, va, s: shift every element one lane up, insert a new value at lane 0
+
+shuf_0 = s, and shuf_i = va[i−1] for lanes 1 to 7.
+
+va      = [ 5,  4,  3,  2,  1,  0,  0,  0 ],   s = 6
+VSLIDE  → [ 6,  5,  4,  3,  2,  1,  0,  0 ]    (the last element, 0, falls off)
+
+Used by: the LMS delay line, where the new sample u(n) enters and the oldest one leaves.
+
+VPERM vd, va, vb: rearrange elements in any order
+
+shuf_i = va[ vb[i] ]. vb tells each lane which element of va to copy.
+
+va       = [10, 20, 30, 40, 50, 60, 70, 80]
+vb       = [ 7,  6,  5,  4,  3,  2,  1,  0]
+VPERM    → [80, 70, 60, 50, 40, 30, 20, 10]    (reversed)
+
+Used by: the cross product (shuffling x, y, z into y, z, x) and any reordering.
+
+VBCAST vd, s: copy one scalar into every lane
+
+shuf_i = s for all 8 lanes.
+
+s = 7
+VBCAST   → [7, 7, 7, 7, 7, 7, 7, 7]
+
+Used by: setting constants, and clearing a vector register to zero (VBCAST v1, s0, because s0 is always 0).
+
+One detail for the RTL
+
+The shuffle network's output must arrive at the R mux at the same pipeline stage as an arithmetic result would. Otherwise two instructions could try to write in the same clock. So in the RTL, shuf_i goes through the same number of delay registers as the arithmetic path, even though it does no maths.
+
+the connection here is not clear can you  explain
+
+In your edited copy, three wires are missing. A2, M and B2 have no arrows coming out of them, so it looks as if the Z mux and X mux only get the feedback signal. In the design, those three registers feed the two muxes.
+
+The missing wires
+From	To	What travels on it
+A2	Z mux (input "a")	Operand a (element i of va)
+M	X mux (input "a×b")	The product from the multiplier
+B2	X mux (input "b")	Operand b (vb[i], vb[c] or the scalar)
+
+Each mux also has a constant 0 input.
+
+The complete picture of this part:
+
+            ┌──────────────┐
+ A1 ──┬────►│ A2 (copy of a)│──── a ───────►┐
+      │     └──────────────┘                │   Z mux  ──── Z ───┐
+      │                        0 ──────────►│  (0 / a / P)       │
+      │                        P (feedback)►┘                    ▼
+      ▼                                                        ┌─────┐     ┌─────────┐
+    [ × ] ── a×b ──► M ───────── a×b ──────►┐                  │ ALU │────►│ P = acc │──┐
+      ▲                                     │   X mux  ──── X ►│     │     └─────────┘  │
+      │                        0 ──────────►│  (0 / a×b / b)   └─────┘                  │
+ B1 ──┴────►  B2 (copy of b) ──── b ───────►┘                                           │
+                                                                                         │
+            Z mux ◄──────────────────── feedback (P) ◄───────────────────────────────────┘
+What each part does
+
+A1 and B1: hold the two operands, a and b, for one clock.
+
+The multiplier (×): multiplies a × b. This takes one clock, and the answer is stored in M.
+
+A2 and B2: why copy a and b? Because the multiply takes one clock, the product reaches M one clock after a and b were in A1/B1. Some instructions don't need the product, they need a and b themselves (for example VADD needs a + b). A2 and B2 hold a and b for that same clock, so a, b and a×b all arrive at the muxes at the same moment. Without A2/B2, an add instruction would reach the ALU one clock too early and get mixed up with the instruction ahead of it.
+
+Z mux: picks the first value the ALU uses:
+
+Choice	Value
+0	zero
+a	from A2
+P	the accumulator (feedback)
+
+X mux: picks the second value the ALU uses:
+
+Choice	Value
+0	zero
+a×b	from M
+b	from B2
+
+ALU: calculates P = Z + X or P = Z − X, depending on alu_sub.
+
+Feedback (P → Z mux): sends the current accumulator back into the Z mux. That's how MAC works: new P = old P + a×b, once every clock.
+
+What the muxes choose for each instruction
+Instruction	Z mux	X mux	ALU	Result in P
+VADD	a	b	add	a + b
+VSUB	a	b	subtract	a − b
+VMUL	0	a×b	add	a × b
+VMAC	P	a×b	add	acc + a × b
+VMAC.Z	0	a×b	add	a × b (new sum)
+VMSU	P	a×b	subtract	acc − a × b
+VACLR	0	0	add	0
+
+Summary: A2, M and B2 are the "menu" of three values. The Z and X muxes each pick one item from that menu, plus 0 or P. The ALU adds or subtracts the two picks.
+
+I can add the three missing wires back into your edited draw.io file in your folder, if you tell me which file you're working on.
+
+According to the current implementation, A2 and B2 output 16-bit data, and M2 and sorry, M uh, outputs 32-bit data, and uh, zero will be the zero to C and X max will be 16-bit. Then those data will push to A. Then there's a problem. The, the data width of uh, especially A2 and the, the A2, B2 and the uh, multiplication is also sorry, width width are different. How that conversion should happen? And also you pull in the feedback to the CMAX, also 48 bits, right? So to the CMAX, there are 48 bit input, 16 bit input, and 0. Then to the next max, there is 32 bit input, 0 input, and 16 bit input. I think that should work. There should be the fixed ship pass to the area.
+
+Yes, you're right. The widths don't match, and they have to be made equal before the muxes. The fix is sign extension: widen every input to 48 bits so both muxes, the ALU and P are all 48 bits wide.
+
+What goes into each mux
+Mux	Input	Width now	After sign extension
+Z mux	P (feedback)	48	48 (no change)
+Z mux	a (from A2)	16	48
+Z mux	0	—	48 zeros
+X mux	a×b (from M)	32	48
+X mux	b (from B2)	16	48
+X mux	0	—	48 zeros
+
+So you add three small sign-extend blocks: one after A2, one after B2 and one after M.
+
+What sign extension means
+
+To make a signed number wider without changing its value, you copy its sign bit (the leftmost bit) into all the new bits on the left:
+
+Value	16-bit	Sign-extended to 48-bit
++5	0x0005	0x0000_0000_0005
+−2	0xFFFE	0xFFFF_FFFF_FFFE
+
+Why not just fill with zeros? Because −2 (0xFFFE) would become 0x0000_0000_FFFE, which is +65,534, a completely different number. Copying the sign bit keeps negative numbers negative.
+
+Cost: sign extension is only wiring: the sign bit is connected to the extra wires. It uses no logic and no extra clock cycle.
+
+Do you also need a fixed shift to line up the scales?
+
+Not with the current ISA. In Q1.15, a and b are on the "×32,768" scale, while a product a×b and the accumulator P are on the "×32,768²" scale. Adding values from two different scales would be wrong. But no current instruction ever does that:
+
+Instruction	Z input	X input	Same scale?
+VADD, VSUB, VSADD	a	b	✓ both are 16-bit values
+VMUL, VSMUL	0	a×b	✓
+VMAC, VMSU, VSMAC, VEMAC	P	a×b	✓ both are products
+VACLR	0	0	✓
+
+The scale is fixed later, by the Round & shift block, using the instruction's sh field: sh = 0 for adds, and sh = 15 for multiplies and MACs.
+
+A fixed shift would be needed only if you later add an instruction that mixes the two scales. One example is "add a 16-bit bias straight into the accumulator" (acc + a). Then the a input to the Z mux would need a fixed left shift by 15 to line it up with the products. That isn't in the ISA now.
+
+How to write it in the RTL
+systemverilog
+logic signed [15:0] a2, b2;     // from the A2, B2 registers
+logic signed [31:0] m;          // from the M register
+logic signed [47:0] p;          // accumulator
+
+// sign extension = copy the sign bit into the new upper bits
+wire signed [47:0] a_ext = {{32{a2[15]}}, a2};
+wire signed [47:0] b_ext = {{32{b2[15]}}, b2};
+wire signed [47:0] m_ext = {{16{m[31]}},  m};
+
+// Z mux and X mux, both 48 bits wide
+always_comb begin
+  case (z_sel)  2'd0: z = '0;   2'd1: z = a_ext;   default: z = p;    endcase
+  case (x_sel)  2'd0: x = '0;   2'd1: x = m_ext;   default: x = b_ext; endcase
+end
+
+wire signed [47:0] alu_out = alu_sub ? (z - x) : (z + x);
+
+Practical tip: write the PE in this behavioural style (plain multiply, add and mux) rather than placing the DSP48E1 by hand. Vivado will recognise the pattern and map it onto one DSP48E1 automatically, and the code stays much easier to read and test.
+
+I can add the three sign-extend blocks (labelled "SEXT 16→48" and "SEXT 32→48") to your PE diagram, if you tell me which draw.io file you're editing.
+
+this is correct right ?
+
+Yes, every data connection in this drawing is correct, and the sign-extend blocks are in the right places. Two things are missing that you should decide on before you present it or write the RTL.
+
+What's correct
+va_i goes to two places: the multiplier (as a) and, through sign extension, the Z mux.
+The B mux picks vb_i, vb[c] or the scalar. Its output goes to the multiplier (as b) and, through sign extension, the X mux.
+The product a·b [31:0] goes through sign extension to the X mux.
+Z mux inputs: sign-extended a, 0, and the P feedback. X mux inputs: sign-extended a·b, sign-extended b, and 0.
+ALU → P, and P [47:0] goes to both the reduction adder tree and Round & shift.
+Round & shift → Saturate → R mux → WB → Vector RF write port, with the lane shuffle network as the R mux's second input.
+Saturate → STATUS.SAT.
+1. The pipeline registers are gone (A1, B1, A2, B2, M)
+
+Now the only registers are P and WB. This means that in one clock cycle the data must travel all the way:
+
+Vector RF → B mux → multiplier → sign extend → X mux → 48-bit ALU → P
+
+This still works, but it's a long path through a lot of logic in one clock. That gives two problems:
+
+Lower clock speed: the clock can only be as fast as the longest path allows, and this path is long. The DSP48E1 only reaches its full speed when its own internal registers (the A, B, M and P registers) are used.
+Your spec and timing table no longer match. The ISA spec describes separate EX1 (multiply) and EX2 (add) stages, and the 7-clock timing table assumes them.
+
+The RTL marks (25%) include static timing analysis and timing optimisation, so I'd put the registers back:
+
+A1 / B1: right after the operands are chosen.
+M: right after the multiplier.
+A2 / B2: in parallel with M.
+
+If you add M back, you must add A2 and B2 too. Otherwise a and b reach the muxes one clock earlier than a·b, and an add instruction would get mixed up with the instruction ahead of it.
+
+If you choose to keep this simpler single-stage version instead, that's a valid choice. Just say so in the spec, and expect a lower maximum clock speed.
+
+2. The control signals are not shown
+
+The diagram no longer shows b_sel, z_sel / x_sel, alu_sub, p_we, sh, res_sel or ce. Without them, a reader can't tell who decides which mux input is chosen. Either:
+
+add them back (orange dashed lines from the Control Unit), or
+title the drawing "PE datapath (control signals not shown)" so it's clear this is on purpose.
+Small fixes (optional)
+Label the widths after sign extension ([47:0] on the lines into the Z and X muxes), so it's obvious both muxes are 48 bits wide.
+Use lowercase signal names (va_i, vb_i, vb[c]) to match the ISA spec.
+Give the "0" inputs a short arrow into their mux, like the other inputs, so they read as real inputs.
+
+is it possible to draw a state diagram for this module if so can you do
+
+Yes, with one clarification. Your PE has no control FSM of its own: it does whatever the Control Unit's signals say on each clock. But the PE does have one thing that remembers information between instructions: the P register (the accumulator). That makes a real state diagram possible, showing what P holds and which instructions change it. It applies to your single-stage drawing and to the pipelined version alike.
+
+The layout is clean. Saving it next to your PE diagram:
+
+I've drawn the state diagram. It's saved in your diagrams folder as PE_Accumulator_States.drawio, with a white background to match your latest PE drawing.
+
+The 3 states
+State	What the P register holds
+CLEAR (green)	0, after reset or VACLR
+SUM (blue)	A correct running sum, built by MAC instructions
+OVERWRITTEN (red)	The result of a non-MAC instruction, so it's no longer a sum
+The transitions (the arrows)
+From → To	Caused by
+reset → CLEAR	Power-up / reset
+CLEAR → SUM	Any MAC (VMAC, VMSU, VSMAC, VEMAC)
+SUM → SUM	Another MAC adds one more product; VRDACC / VRSUM only read P
+SUM → CLEAR	VACLR
+CLEAR or SUM → OVERWRITTEN	VADD, VSUB, VSADD, VMUL, VSMUL, VDOT (they all write their result into P)
+OVERWRITTEN → SUM	A MAC with .Z, which starts a new sum
+OVERWRITTEN → CLEAR	VACLR
+OVERWRITTEN → OVERWRITTEN	A MAC without .Z, which gives a wrong result (it adds to a value that isn't a sum)
+
+A box on the right of the diagram lists the instructions that never touch P, so the state doesn't change: loads and stores, VSLIDE, VPERM, VBCAST, all scalar, control and DMA instructions, and stalls. The box also shows what VRDACC reads in each state.
+
+How to use it
+In your presentation: it explains the rule in one picture: read the sum out with VRDACC before using VADD, VMUL or VDOT.
+In verification: each arrow is a test case. The red "wrong result" arrow can become a check in the testbench that warns if a program ever does it.
+In the RTL: you don't build this as a separate state machine. P is just a 48-bit register. The diagram describes how that register behaves, which helps you check that your RTL matches.
+
+The FSM that the hardware actually contains belongs in the Control Unit (states such as IDLE → RUN → STALL / DMA_WAIT → HALT / ERROR). That's the next one worth drawing before writing RTL, and I can do it the same way.
+
+PE Accumulator States
+DRAWIO 
+
+can you draw state diagram for the control unit
+
+Yes. The Control Unit is the part of the processor that really is a state machine, so this one is a true hardware FSM. I'll draw it in the same style as the accumulator diagram.
+
+I've drawn the Control Unit's state machine and saved it to your diagrams folder as Control_Unit_FSM.drawio. Unlike the accumulator diagram, this one is a real FSM: in the RTL it becomes a small state register and a case statement.
+
+The 8 states
+State	What the Control Unit does	Leaves when
+IDLE	Nothing; BUSY = 0, waiting for the ARM	START = 1 → INIT
+INIT	Copies ARG1–ARG15 into s1–s15 and sets PC = PC_START (1 clock)	Always → RUN
+RUN	Fetches, decodes and issues one instruction per clock, and picks the next PC	See the transitions below
+STALL	Holds the PC and the instruction in ID; later pipeline stages keep moving	Operands ready → RUN
+DMA_WAIT	Holds the PC until the DMA transfer has finished	Transfer finished → RUN; DMA error → ERROR
+DRAIN	After HALT: stops fetching, lets the instructions already in the pipeline finish	Pipeline empty → DONE
+DONE	Sets STATUS.DONE and sends the interrupt to the ARM (1 clock)	Always → IDLE
+ERROR	Saves ERR_CODE and ERR_PC, sets STATUS.ERROR, sends the interrupt (1 clock)	Always → IDLE
+What makes RUN move to another state
+Condition	Goes to
+A source register is not ready yet (the scoreboard says wait), or the DMA queue is full	STALL
+DMAWAIT and the transfer is not finished	DMA_WAIT
+HALT	DRAIN
+Illegal opcode, misaligned address, address out of range, or loops nested too deep	ERROR
+Anything else	Stays in RUN: next PC = PC + 1, a branch target, or the start of a LOOP body
+
+The diagram also includes:
+
+An outputs table: BUSY, whether new instructions are fetched, and what the CYCLES counter does in each state.
+A box on how RUN picks the next PC: a taken branch first, then the end of a LOOP body, otherwise PC + 1.
+A note on SOFT_RESET: it returns to IDLE from any state. The arrows aren't drawn to keep the picture clean.
+Example: the dot-product program walking through the states
+IDLE ─START→ INIT → RUN (SLI, SLI, SLI, DMARD, DMARD)
+                  → DMA_WAIT (DMAWAIT: waiting for the two vectors to arrive)
+                  → RUN (VLD, VLD, VDOT …)
+                  → STALL (SOUT needs s10, but VDOT hasn't finished yet)
+                  → RUN (SOUT, HALT)
+                  → DRAIN → DONE (interrupt to the ARM) → IDLE
+Two things this adds to your design
+DRAIN is new. The ISA spec only says "HALT sets DONE". In hardware, instructions issued just before HALT are still inside the pipeline, so the processor must wait for them to finish before saying DONE. Otherwise the ARM could read a result that hasn't been written yet. It's worth adding one line about this to the spec.
+Programs should run DMAWAIT 2 before HALT, so the last DMAWR has really finished before the ARM is told the results are in DDR. Your example programs already do this.
+
+For the RTL, 8 states fit in a 3-bit state register. The usual style is one always_ff block for the state register and one always_comb block with a case statement for the next state and outputs.
+
+Control Unit FSM
+DRAWIO 
+
+Data signals (in and out of the PE)
+Signal    Width    From → To
+va_i    16    Vector RF read port A (element i of va) → A1
+vb_i    16    Vector RF read port B (element i of vb) → B mux
+vb[c]    16    Lane-select mux (one chosen lane of vb, sent to all PEs) → B mux
+scalar    16    Scalar RF (clamped to 16 bits, sent to all PEs) → B mux
+shuf_i    16    Lane shuffle network → R mux
+P_i    48    P register → reduction adder tree (VDOT / VRSUM)
+vd_i    16    WB register → Vector RF write port (element i of vd)
+sat_i    1    Saturate → STATUS.SAT (OR of all 8 lanes)
+Control signals (from the Control Unit)
+Signal    Goes to    Meaning
+b_sel[1:0]    B mux    0 = vb[i], 1 = vb[c], 2 = scalar
+opmode (z_sel, x_sel)    Z mux, X mux    Z: 0 / a / P (feedback). X: 0 / a×b / b
+alu_sub    ALU    0 = add, 1 = subtract
+p_we    P register    1 = write a new value into P (and so into acc)
+sh[4:0]    Round & shift    Shift amount from the instruction
+res_sel    R mux    0 = arithmetic result, 1 = shuffled data
+ce (not drawn as a line)    All pipeline registers    0 = hold (stall), 1 = move forward
+Control settings for each instruction
+Instruction    b_sel    Z    X    alu_sub    p_we    Result
+VADD    vb[i]    a    b    0    1    a + b
+VSUB    vb[i]    a    b    1    1    a − b
+VSADD    scalar    a    b    0    1    a + scalar
+VMUL    vb[i]    0    a×b    0    1    a × b, then ≫ sh
+VSMUL    scalar    0    a×b    0    1    a × scalar, then ≫ sh
+VMAC    vb[i]    P    a×b    0    1    acc + a × b
+VMAC.Z    vb[i]    0    a×b    0    1    starts a new sum
+VMSU    vb[i]    P    a×b    1    1    acc − a × b
+VSMAC    scalar    P    a×b    0    1    acc + a × scalar
+VEMAC    vb[c]    P    a×b    0    1    acc + a × vb[c]
+VACLR    —    0    0    0    1    acc = 0
+VRDACC    —    —    —    —    0    Reads P out through round/saturate; acc is kept
+VDOT    vb[i]    0    a×b    0    1    P_i = product → reduction tree
+VRSUM    —    —    —    —    0    P_i = acc → reduction tree
+VSLIDE, VPERM, VBCAST    —    —    —    —    0    R mux selects shuf_i; arithmetic is skipped
+Can you represent these instructions in drawio in a nicer way
+also tell me one use case VEMAC
+
+I'll put the three tables into one draw.io page: colour-coded by instruction group, with two extra columns (sh and whether vd is written), so the whole PE control story fits on one sheet.
+
+I've put the three tables on one draw.io page, saved in your diagrams folder as PE_Signals_and_Control.drawio:
+
+Data signals: inputs are tinted green and outputs blue.
+Control signals: what each signal controls and what its values mean.
+Control settings per instruction: rows are coloured by group (element-wise add, multiply, multiply-accumulate, accumulator, reduction, lane movement). Every p_we = 1 cell is highlighted, so you can see at a glance which instructions change the accumulator.
+
+What I changed from your text version:
+
+opmode is now two signals, z_sel and x_sel, with their codes.
+Two new columns in the instruction table:
+sh: 0 for adds, the instruction's value for multiplies.
+vd_we: whether the instruction writes a vector register. MAC instructions don't, because their result stays in the accumulator.
+vd_we is also listed as a control signal.
+One use case for VEMAC: matrix multiply
+
+What VEMAC does: VEMAC va, vb, c takes one element of vb (the one in lane c), sends it to all 8 lanes, multiplies it by va, and adds the result to the accumulator: acc[i] += va[i] × vb[c].
+
+Why matrix multiply needs it: in Y = K · X, row i of Y is built like this:
+
+Y row i = K[i][0] × (X row 0) + K[i][1] × (X row 1) + … + K[i][7] × (X row 7)
+
+Each term is one number from K times a whole row of X. VEMAC does exactly one such term.
+
+Where the data sits:
+
+v0 … v7 hold the 8 rows of X.
+v8 holds row i of K, loaded with one VLD.
+
+Small example (first 3 lanes shown, 2 terms):
+
+v8 (row i of K) = [ 2,  3, … ]
+v0 (X row 0)    = [ 1,  2,  3, … ]
+v1 (X row 1)    = [10, 20, 30, … ]
+
+VEMAC.Z v0, v8, 0    → takes K[i][0] = 2 from lane 0 of v8
+                       acc = 2 × [1, 2, 3]       = [ 2,  4,  6]
+VEMAC   v1, v8, 1    → takes K[i][1] = 3 from lane 1 of v8
+                       acc += 3 × [10, 20, 30]   = [32, 64, 96]
+
+Check the first element by hand: Y[i][0] = 2×1 + 3×10 = 32 ✓
+
+After all 8 VEMACs, VRDACC copies the finished row of Y into a vector register.
+
+Why not just use VSMAC? VSMAC needs the K element in a scalar register, so each term would need an extra SLD to fetch it from memory first. That's 16 instructions per row instead of 8. VEMAC picks the element straight out of the vector register that's already loaded, so it halves the instruction count for matrix multiply
