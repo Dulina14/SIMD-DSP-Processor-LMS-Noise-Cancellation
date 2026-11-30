@@ -6,6 +6,8 @@
 // live in one package. See docs/ISA_Specification.md and
 // diagrams/PE_Internals.drawio.
 // =============================================================================
+`timescale 1ns/1ps
+
 package simd_pkg;
 
   // ---------------------------------------------------------------- widths
@@ -50,5 +52,47 @@ package simd_pkg;
 
   // A bubble: changes nothing. The Control Unit sends this when ID stalls.
   localparam pe_ctrl_t PE_NOP = '0;
+
+  // --------------------------------------- lane shuffle network (shuf_op)
+  localparam logic [1:0] SHUF_NONE  = 2'd0;
+  localparam logic [1:0] SHUF_SLIDE = 2'd1;  // vd = [s, va0 .. va(N-2)]
+  localparam logic [1:0] SHUF_PERM  = 2'd2;  // vd[i] = va[vb[i] mod N]
+  localparam logic [1:0] SHUF_BCAST = 2'd3;  // vd[i] = s
+
+  // ------------------------------------------------ vector PE operations
+  // What the PEs do for each vector instruction. Loads, stores and
+  // shuffles use VOP_NONE / VOP_SHUF; the rest of their work is elsewhere.
+  typedef enum logic [3:0] {
+    VOP_NONE, VOP_ADD, VOP_SUB, VOP_SADD, VOP_MUL, VOP_SMUL,
+    VOP_MAC, VOP_MSU, VOP_SMAC, VOP_EMAC, VOP_ACLR, VOP_RDACC,
+    VOP_DOT, VOP_RSUM, VOP_SHUF
+  } vop_t;
+
+  // The PE control table (diagrams/PE_Internals.drawio). The decoder in the
+  // Control Unit calls this, so the table exists in exactly one place.
+  //   sh : shift from the instruction (multiplies, VRDACC, VDOT, VRSUM)
+  //   z  : the .Z bit: a MAC starts a new sum instead of adding to acc
+  function automatic pe_ctrl_t vop_ctrl(vop_t op, logic [SHW-1:0] sh, logic z);
+    pe_ctrl_t c;
+    c = PE_NOP;
+    unique case (op)
+      VOP_ADD:   begin c.b_sel = B_VB;     c.z_sel = Z_A;    c.x_sel = X_B;   c.p_we = 1'b1; c.vd_we = 1'b1; end
+      VOP_SUB:   begin c.b_sel = B_VB;     c.z_sel = Z_A;    c.x_sel = X_B;   c.alu_sub = 1'b1; c.p_we = 1'b1; c.vd_we = 1'b1; end
+      VOP_SADD:  begin c.b_sel = B_SCALAR; c.z_sel = Z_A;    c.x_sel = X_B;   c.p_we = 1'b1; c.vd_we = 1'b1; end
+      VOP_MUL:   begin c.b_sel = B_VB;     c.z_sel = Z_ZERO; c.x_sel = X_MUL; c.p_we = 1'b1; c.vd_we = 1'b1; c.sh = sh; end
+      VOP_SMUL:  begin c.b_sel = B_SCALAR; c.z_sel = Z_ZERO; c.x_sel = X_MUL; c.p_we = 1'b1; c.vd_we = 1'b1; c.sh = sh; end
+      VOP_MAC:   begin c.b_sel = B_VB;     c.z_sel = z ? Z_ZERO : Z_P; c.x_sel = X_MUL; c.p_we = 1'b1; end
+      VOP_MSU:   begin c.b_sel = B_VB;     c.z_sel = z ? Z_ZERO : Z_P; c.x_sel = X_MUL; c.alu_sub = 1'b1; c.p_we = 1'b1; end
+      VOP_SMAC:  begin c.b_sel = B_SCALAR; c.z_sel = z ? Z_ZERO : Z_P; c.x_sel = X_MUL; c.p_we = 1'b1; end
+      VOP_EMAC:  begin c.b_sel = B_VBC;    c.z_sel = z ? Z_ZERO : Z_P; c.x_sel = X_MUL; c.p_we = 1'b1; end
+      VOP_ACLR:  begin c.z_sel = Z_ZERO;   c.x_sel = X_ZERO; c.p_we = 1'b1; end
+      VOP_RDACC: begin c.vd_we = 1'b1; c.sh = sh; end
+      VOP_DOT:   begin c.b_sel = B_VB;     c.z_sel = Z_ZERO; c.x_sel = X_MUL; c.p_we = 1'b1; c.sh = sh; end
+      VOP_RSUM:  begin c.sh = sh; end
+      VOP_SHUF:  begin c.res_sel = RES_SHUF; c.vd_we = 1'b1; end
+      default:   c = PE_NOP;
+    endcase
+    return c;
+  endfunction
 
 endpackage

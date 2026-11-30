@@ -21,6 +21,8 @@
 // Written behaviourally (plain *, +, muxes) so Vivado can infer one DSP48E1:
 // A1/B1 -> AREG/BREG, M -> MREG, P -> PREG.
 // =============================================================================
+`timescale 1ns/1ps
+
 module simd_pe
   import simd_pkg::*;
 (
