@@ -1,7 +1,12 @@
 ; matmul_8x8.s  -  Y = K . X + A   (8 x 8, Q1.15)
+; Args: s1 = DDR address of K, X, A (192 elements, in that order)
+;       s3 = DDR address of Y (64 elements)
 ; DMEM layout: K at 0, X at 64, A at 128, Y at 192
-; (load K, X, A with DMARD + DMAWAIT first, as in vector_add.s)
 
+        SLI     s5, 0
+        SLI     s8, 384          ; 3 matrices x 64 elements x 2 bytes
+        DMARD   s1, s5, s8       ; K, X, A: DDR -> DMEM
+        DMAWAIT 1
         SLI     s5, 64
         VLD     v0, [s5]+        ; X row 0   (rows of X stay in v0-v7)
         VLD     v1, [s5]+
@@ -29,4 +34,8 @@
           VRDACC  v9, 15         ; v9 = row i of K * X
           VADD    v9, v9, v10    ; + bias row i (no separate accumulator block)
           VST     v9, [s8]+      ; store row i of Y
+        SLI     s8, 192
+        SLI     s9, 128          ; 64 elements x 2 bytes
+        DMAWR   s3, s8, s9       ; Y: DMEM -> DDR
+        DMAWAIT 2
         HALT

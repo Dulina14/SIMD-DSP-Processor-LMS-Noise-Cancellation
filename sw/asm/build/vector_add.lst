@@ -1,0 +1,17 @@
+000  11400000  SLI     s5, 0            ; DMEM address of a
+001  11801000  SLI     s6, 4096         ; DMEM address of b
+002  11C02000  SLI     s7, 8192         ; DMEM address of c
+003  1A110000  SADD    s8, s4, s4       ; bytes = 2 * n
+004  E0056000  DMARD   s1, s5, s8       ; a: DDR -> DMEM
+005  E009A000  DMARD   s2, s6, s8       ; b: DDR -> DMEM
+006  2A500060  SSRA    s9, s4, 3        ; rows = n / 8
+007  E8000001  DMAWAIT 1                ; wait for both reads
+008  50240004  LOOP    s9, 4
+009  60560000  VLD   v1, [s5]+        ; 8 elements of a
+00A  609A0000  VLD   v2, [s6]+        ; 8 elements of b
+00B  80C48000  VADD  v3, v1, v2       ; 8 additions at once
+00C  64DE0000  VST   v3, [s7]+
+00D  11C02000  SLI     s7, 8192         ; reset pointer
+00E  E40DE000  DMAWR   s3, s7, s8       ; c: DMEM -> DDR
+00F  E8000002  DMAWAIT 2
+010  04000000  HALT

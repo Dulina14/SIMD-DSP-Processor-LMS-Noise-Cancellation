@@ -1,0 +1,23 @@
+000  11400000  SLI     s5, 0            ; DMEM address of the u block   (Buffer A)
+001  11801000  SLI     s6, 4096         ; DMEM address of the d block   (Buffer A)
+002  11C02000  SLI     s7, 8192         ; DMEM address of the e block   (Buffer B)
+003  1A110000  SADD    s8, s4, s4       ; bytes = 2 * n
+004  E0056000  DMARD   s1, s5, s8       ; u(n): DDR -> DMEM
+005  E009A000  DMARD   s2, s6, s8       ; d(n): DDR -> DMEM
+006  94400000  VBCAST  v1, s0           ; weights w = 0
+007  94800000  VBCAST  v2, s0           ; delay line x = 0
+008  E8000001  DMAWAIT 1                ; wait until both blocks have arrived
+009  50100009  LOOP    s4, 9
+00A  32960000  SLD    s10, [s5]+        ; u(n)
+00B  988A8000  VSLIDE v2, v2, s10       ; x = [u(n) ... u(n-7)]
+00C  C2C481E0  VDOT   s11, v1, v2, 15   ; y(n) = w . x   (8 PEs + adder tree)
+00D  331A0000  SLD    s12, [s6]+        ; d(n)
+00E  1F32C000  SSUB   s12, s12, s11     ; e(n) = d(n) - y(n)
+00F  371E0000  SST    s12, [s7]+        ; store e(n)
+010  23B341E0  SMUL   s14, s12, s13, 15 ; g = 2mu * e(n)
+011  90CB81E0  VSMUL  v3, v2, s14, 15   ; g * x
+012  8044C000  VADD   v1, v1, v3        ; w = w + g * x
+013  11C02000  SLI     s7, 8192
+014  E40DE000  DMAWR   s3, s7, s8       ; e(n): DMEM -> DDR
+015  E8000002  DMAWAIT 2
+016  04000000  HALT                     ; DONE + interrupt to the ARM
