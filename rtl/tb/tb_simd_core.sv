@@ -115,6 +115,13 @@ module tb_simd_core;
     if (retire) instrs <= instrs + 1;
   end
 
+  // sampled in the clock where DONE is high
+  bit pending_at_done = 0;
+  always @(posedge clk) if (done) begin
+    for (int r = 0; r < 16; r++) if (dut.scnt[r] != 0 || dut.vcnt[r] != 0) pending_at_done = 1;
+    if (dut.s1_we || dut.s2_we || dut.s3_we || dut.s4_we || dut.red_we || dut.vrf_we) pending_at_done = 1;
+  end
+
   // ================================================================ test
   string       dir;
   logic [31:0] prog    [0:(1<<IMEM_AW)-1];
@@ -148,7 +155,7 @@ module tb_simd_core;
     @(negedge clk); start = 0;
 
     fork
-      begin wait (done || err); end
+      begin wait (done || err); #1; end
       begin repeat (2_000_000) @(posedge clk); $display("ERROR: timeout"); errors++; end
     join_any
     disable fork;
@@ -181,6 +188,14 @@ module tb_simd_core;
           bad++;
         end
       if (bad) begin errors++; $display("       %0d DDR words differ", bad); end
+    end
+    // an exception must leave no trace: the faulting instruction did nothing
+    if (meta[0] != 0 && dut.u_lsu.g_bank[0].u_bank.mem[0] !== 16'd0) begin
+      errors++; $display("ERROR: the faulting instruction still wrote DMEM[0]");
+    end
+    // at DONE every result must already be written back (DRAIN long enough)
+    if (meta[0] == 0 && pending_at_done) begin
+      errors++; $display("ERROR: results still in the pipeline when DONE was raised");
     end
     if (meta[4] != 2 && sat_seen != meta[4][0]) begin
       errors++; $display("ERROR: STATUS.SAT = %0d, expected %0d", sat_seen, meta[4]);

@@ -1,0 +1,77 @@
+000  10405678  SLI     s1, 0x5678
+001  14401234  SLUI    s1, 0x1234
+002  08040000  SOUT    s1, 0
+003  10C00003  SLI     s3, 3
+004  11000005  SLI     s4, 5
+005  10800000  SLI     s2, 0
+006  500C0002  LOOP    s3, 2            ; outer body: the next 2 instructions
+007  50100001  LOOP    s4, 1            ; inner body: the next 1 instruction
+008  24880001  SADDI   s2, s2, 1        ; last instruction of BOTH loops
+009  50000001  LOOP    s0, 1            ; count 0: the body must be SKIPPED
+00A  24880064  SADDI   s2, s2, 100
+00B  08080001  SOUT    s2, 1
+00C  1140000A  SLI     s5, 10
+00D  11800000  SLI     s6, 0
+00E  25980002  again:  SADDI   s6, s6, 2
+00F  2557FFFF  SADDI   s5, s5, -1
+010  4543FFFD  BNE     s5, s0, again
+011  11C3FFFB  SLI     s7, -5
+012  49C00001  BLT     s7, s0, neg      ; -5 < 0: taken
+013  118003E7  SLI     s6, 999          ; skipped
+014  25980064  neg:    SADDI   s6, s6, 100
+015  4C000001  JMP     over
+016  11800309  SLI     s6, 777          ; skipped
+017  4183FFFF  over:   BEQ     s6, s0, over     ; not taken (s6 != 0)
+018  08180002  SOUT    s6, 2
+019  12004000  SLI     s8, 16384
+01A  1243A000  SLI     s9, -24576
+01B  22A241E0  SMUL    s10, s8, s9, 15
+01C  08280003  SOUT    s10, 3
+01D  2AE80040  SSRA    s11, s10, 2
+01E  2EEC0080  SSLL    s11, s11, 4
+01F  082C0004  SOUT    s11, 4
+020  13009C40  SLI     s12, 40000
+021  13400064  SLI     s13, 100         ; DMEM address 100
+022  37360000  SST     s12, [s13]+      ; DMEM[100] = 32767 (sets STATUS.SAT), s13 = 101
+023  13000309  SLI     s12, 777
+024  37340004  SST     s12, [s13+4]     ; DMEM[105] = 777
+025  33B5FFFF  SLD     s14, [s13-1]     ; DMEM[100] -> 32767
+026  33F40004  SLD     s15, [s13+4]     ; DMEM[105] -> 777
+027  1BBBC000  SADD    s14, s14, s15
+028  08380005  SOUT    s14, 5
+029  10400001  SLI     s1, 1
+02A  10800002  SLI     s2, 2
+02B  10C00003  SLI     s3, 3
+02C  94800000  VBCAST  v2, s0
+02D  95000000  VBCAST  v4, s0
+02E  11400001  SLI     s5, 1
+02F  12400008  SLI     s9, 8
+030  50240004  LOOP    s9, 4
+031  2597FFFF  SADDI   s6, s5, -1
+032  99118000  VSLIDE  v4, v4, s6     ; v4 = [k-1, older ...]
+033  98894000  VSLIDE  v2, v2, s5     ; v2 = [k,   older ...]
+034  25540001  SADDI   s5, s5, 1
+035  9CC90000  VPERM   v3, v2, v4       ; v3[i] = v2[7-i] = i+1
+036  944C0000  VBCAST  v1, s3           ; v1 = 3 in every lane
+037  894C4000  VMUL    v5, v3, v1, 0    ; 3k
+038  8594C000  VSUB    v6, v5, v3       ; 2k
+039  8D984000  VSADD   v6, v6, s1       ; 2k+1
+03A  C1D8C000  VDOT    s7, v6, v3, 0
+03B  134000C8  SLI     s13, 200
+03C  64F60000  VST     v3, [s13]+       ; DMEM[200..207] = v3, s13 = 208
+03D  6235FFF8  VLD     v8, [s13-8]      ; v8 = v3
+03E  C2220000  VDOT    s8, v8, v8, 0
+03F  19DE0000  SADD    s7, s7, s8
+040  081C0006  SOUT    s7, 6
+041  A40CC001  VMAC.Z  v3, v3
+042  A80C4000  VMSU    v3, v1
+043  AC0C8000  VSMAC   v3, s2
+044  C6400000  VRSUM   s9, 0
+045  B5C00000  VRDACC  v7, 0
+046  C29CC000  VDOT    s10, v7, v3, 0
+047  12C02710  SLI     s11, 10000
+048  2326C000  SMUL    s12, s9, s11, 0
+049  1B328000  SADD    s12, s12, s10
+04A  08300007  SOUT    s12, 7
+04B  C3CCC000  VDOT    s15, v3, v3, 0   ; result nobody reads: HALT must wait for it (DRAIN)
+04C  04000000  HALT

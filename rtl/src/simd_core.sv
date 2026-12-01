@@ -13,19 +13,32 @@
 // FSM (diagrams/Control_Unit_FSM.drawio):
 //   IDLE -START-> INIT -> RUN -HALT-> DRAIN -> DONE -> IDLE
 //                          └-exception / DMA error-> ERROR -> IDLE
-//   STALL and DMA_WAIT are RUN cycles in which the instruction in ID waits:
-//   nothing issues, a bubble goes down the pipeline, the PC holds.
+//   STALL and DMA_WAIT are RUN cycles in which the instruction in ID waits.
 //
-// Pipeline: IF -> ID -> EX1 -> EX2 -> WB. The instruction in ID either issues
-// (all its operands are ready) or waits. One instruction issues per clock.
-// The next PC is chosen in ID, so a taken branch or a LOOP jump-back costs
-// no extra cycle.
+// Pipeline (version 2, for timing):
 //
-// Scoreboard (no forwarding in version 1): each register has a small counter
-// = clocks until a reader may issue. Issue sets it, it counts down to 0.
+//   IF  -> ID -> RR -> EX1 -> EX2 -> WB
+//
+//   ID  decode + scoreboard + issue decision + next PC (incl. LOOP jump-back)
+//   RR  read registers, compute addresses, check exceptions, resolve
+//       branches, then drive the datapath / load-store unit / scalar pipeline
+//
+//   Version 1 did ID and RR in one clock: the path from the Instruction Memory
+//   output through decode, register read, the 32-bit address adders and the
+//   exception checks to every issue-controlled flip-flop was 15.2 ns (about
+//   65 MHz). Splitting it keeps the block-RAM output delay and the adders in
+//   different clocks.
+//
+//   Costs: a taken branch (and a LOOP whose count is 0) squashes the one
+//   instruction behind it in ID: 1 bubble. LOOP jump-back stays free: the
+//   loop stack sits in ID, with a bypass for a LOOP that is still in RR.
+//   Rule: a branch must not be the last instruction of a LOOP body.
+//
+// Scoreboard (no forwarding): each register has a counter = clocks until a
+// reader may issue. Issue sets it, it counts down to 0.
 //   vector result, scalar ALU result, SLD          : reader 4 clocks later
 //   VDOT / VRSUM result (through the adder tree)    : reader 7 clocks later
-// An instruction waits while any register it reads OR writes is still busy.
+// An instruction waits in ID while any register it reads OR writes is busy.
 //
 // Not in version 1: VLDS / VSTS (raise ILLEGAL_OP).
 // =============================================================================
@@ -103,19 +116,74 @@ module simd_core
 
   localparam int DEPTH = 1 << DMEM_AW;
 
-  // Core-wide synchronous reset: power-on reset or SOFT_RESET
-  wire rst_n = rstn && !soft_reset;
+  wire rst_n = rstn && !soft_reset;      // power-on reset or SOFT_RESET
 
   // ===========================================================================
-  // FSM
+  // Decoder: a pure function of the instruction bits, used in ID and in RR
+  // ===========================================================================
+  typedef struct packed {
+    logic       need_va, need_vb, need_vd;            // vector regs read
+    logic       need_sa, need_sb, need_sc, need_sd;   // scalar regs read
+    logic       wr_v, wr_s, wr_sred;                  // results written
+    logic       legal, is_vec, is_mem, is_branch, is_loop, is_dma, is_halt;
+    logic [3:0] vop;                                  // vop_t
+    logic [1:0] shuf;
+    logic [2:0] mop;                                  // mem_op_t
+  } dec_t;
+
+  function automatic dec_t decode(logic [31:0] i);
+    dec_t d;
+    d = '0;
+    d.legal = 1'b1;
+    d.vop   = VOP_NONE;
+    d.shuf  = SHUF_NONE;
+    d.mop   = MEM_NONE;
+    case (i[31:26])
+      OP_NOP, OP_DMAWAIT: ;
+      OP_HALT:  d.is_halt = 1;
+      OP_SOUT:  d.need_sa = 1;
+      OP_SLI:   d.wr_s = 1;
+      OP_SLUI:  begin d.need_sd = 1; d.wr_s = 1; end
+      OP_SADD, OP_SSUB, OP_SMUL: begin d.need_sa = 1; d.need_sb = 1; d.wr_s = 1; end
+      OP_SADDI, OP_SSRA, OP_SSLL: begin d.need_sa = 1; d.wr_s = 1; end
+      OP_SLD:   begin d.need_sa = 1; d.wr_s = 1; d.is_mem = 1; d.mop = MEM_SLD; end
+      OP_SST:   begin d.need_sa = 1; d.need_sd = 1; d.is_mem = 1; d.mop = MEM_SST; end
+      OP_BEQ, OP_BNE, OP_BLT: begin d.need_sd = 1; d.need_sa = 1; d.is_branch = 1; end
+      OP_JMP:   d.is_branch = 1;
+      OP_LOOP:  begin d.need_sa = 1; d.is_loop = 1; end
+      OP_VLD:   begin d.need_sa = 1; d.wr_v = 1; d.is_mem = 1; d.mop = MEM_VLD; end
+      OP_VST:   begin d.need_sa = 1; d.need_vd = 1; d.is_mem = 1; d.mop = MEM_VST; end
+      OP_VADD:  begin d.need_va = 1; d.need_vb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_ADD;  end
+      OP_VSUB:  begin d.need_va = 1; d.need_vb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_SUB;  end
+      OP_VMUL:  begin d.need_va = 1; d.need_vb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_MUL;  end
+      OP_VSADD: begin d.need_va = 1; d.need_sb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_SADD; end
+      OP_VSMUL: begin d.need_va = 1; d.need_sb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_SMUL; end
+      OP_VBCAST:begin d.need_sa = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_SHUF; d.shuf = SHUF_BCAST; end
+      OP_VSLIDE:begin d.need_va = 1; d.need_sb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_SHUF; d.shuf = SHUF_SLIDE; end
+      OP_VPERM: begin d.need_va = 1; d.need_vb = 1; d.wr_v = 1; d.is_vec = 1; d.vop = VOP_SHUF; d.shuf = SHUF_PERM; end
+      OP_VACLR: begin d.is_vec = 1; d.vop = VOP_ACLR; end
+      OP_VMAC:  begin d.need_va = 1; d.need_vb = 1; d.is_vec = 1; d.vop = VOP_MAC;  end
+      OP_VMSU:  begin d.need_va = 1; d.need_vb = 1; d.is_vec = 1; d.vop = VOP_MSU;  end
+      OP_VSMAC: begin d.need_va = 1; d.need_sb = 1; d.is_vec = 1; d.vop = VOP_SMAC; end
+      OP_VEMAC: begin d.need_va = 1; d.need_vb = 1; d.is_vec = 1; d.vop = VOP_EMAC; end
+      OP_VRDACC:begin d.wr_v = 1; d.is_vec = 1; d.vop = VOP_RDACC; end
+      OP_VDOT:  begin d.need_va = 1; d.need_vb = 1; d.wr_sred = 1; d.is_vec = 1; d.vop = VOP_DOT; end
+      OP_VRSUM: begin d.wr_sred = 1; d.is_vec = 1; d.vop = VOP_RSUM; end
+      OP_DMARD, OP_DMAWR: begin d.need_sa = 1; d.need_sb = 1; d.need_sc = 1; d.is_dma = 1; end
+      default:  d.legal = 1'b0;                   // includes VLDS / VSTS in version 1
+    endcase
+    return d;
+  endfunction
+
+  // ===========================================================================
+  // FSM state
   // ===========================================================================
   typedef enum logic [2:0] { S_IDLE, S_INIT, S_RUN, S_DRAIN, S_DONE, S_ERROR } state_t;
   state_t state, state_n;
-
   logic [3:0] drain_cnt;
 
   // ===========================================================================
-  // Instruction Memory + fetch
+  // Instruction Memory
   // ===========================================================================
   logic               imem_rd_en;
   logic [IMEM_AW-1:0] imem_raddr;
@@ -129,85 +197,70 @@ module simd_core
   );
 
   // ===========================================================================
-  // Decode (ID)
+  //                                  ID STAGE
   // ===========================================================================
-  wire [5:0]  op   = ir[31:26];
-  wire [3:0]  fd   = ir[25:22];
-  wire [3:0]  fa   = ir[21:18];
-  wire [3:0]  fb   = ir[17:14];
-  wire [3:0]  fc   = ir[13:10];
-  wire [4:0]  fsh  = ir[9:5];
-  wire        fz   = ir[0];
-  wire        fp   = ir[17];
-  wire [31:0] imm18 = {{14{ir[17]}}, ir[17:0]};
-  wire [31:0] off17 = {{15{ir[16]}}, ir[16:0]};
+  dec_t       di;
+  assign di = decode(ir);
+  wire [3:0]  di_d = ir[25:22], di_a = ir[21:18], di_b = ir[17:14], di_c = ir[13:10];
 
-  // ---- operand / result usage per instruction
-  logic need_va, need_vb, need_vd;          // vector registers read (vd: VST data)
-  logic need_sa, need_sb, need_sc, need_sd; // scalar registers read
-  logic wr_v, wr_s, wr_sred;                // writes: vector vd, scalar sd (WB), sd (tree)
-  logic legal, is_vec, is_mem, is_branch;
-  vop_t vop;
-  logic [1:0] shuf;
-  mem_op_t mop;
+  // RR stage registers (declared here; filled at the end of ID)
+  logic               rr_valid;
+  logic [31:0]        rr_ir;
+  logic [IMEM_AW-1:0] rr_pc;
+  logic               rr_npc_ovf;
+  dec_t               dr;
+  assign dr = decode(rr_ir);
 
-  always_comb begin
-    {need_va, need_vb, need_vd, need_sa, need_sb, need_sc, need_sd} = '0;
-    {wr_v, wr_s, wr_sred, is_vec, is_mem, is_branch} = '0;
-    legal = 1'b1;
-    vop   = VOP_NONE;
-    shuf  = SHUF_NONE;
-    mop   = MEM_NONE;
-    unique case (op)
-      OP_NOP, OP_HALT, OP_DMAWAIT: ;
-      OP_SOUT:  need_sa = 1;
-      OP_SLI:   wr_s = 1;
-      OP_SLUI:  begin need_sd = 1; wr_s = 1; end
-      OP_SADD, OP_SSUB, OP_SMUL: begin need_sa = 1; need_sb = 1; wr_s = 1; end
-      OP_SADDI, OP_SSRA, OP_SSLL: begin need_sa = 1; wr_s = 1; end
-      OP_SLD:   begin need_sa = 1; wr_s = 1; is_mem = 1; mop = MEM_SLD; end
-      OP_SST:   begin need_sa = 1; need_sd = 1; is_mem = 1; mop = MEM_SST; end
-      OP_BEQ, OP_BNE, OP_BLT: begin need_sd = 1; need_sa = 1; is_branch = 1; end   // B format: regs in d, a
-      OP_JMP:   is_branch = 1;
-      OP_LOOP:  need_sa = 1;
-      OP_VLD:   begin need_sa = 1; wr_v = 1; is_mem = 1; mop = MEM_VLD; end
-      OP_VST:   begin need_sa = 1; need_vd = 1; is_mem = 1; mop = MEM_VST; end
-      OP_VADD:  begin need_va = 1; need_vb = 1; wr_v = 1; is_vec = 1; vop = VOP_ADD;  end
-      OP_VSUB:  begin need_va = 1; need_vb = 1; wr_v = 1; is_vec = 1; vop = VOP_SUB;  end
-      OP_VMUL:  begin need_va = 1; need_vb = 1; wr_v = 1; is_vec = 1; vop = VOP_MUL;  end
-      OP_VSADD: begin need_va = 1; need_sb = 1; wr_v = 1; is_vec = 1; vop = VOP_SADD; end
-      OP_VSMUL: begin need_va = 1; need_sb = 1; wr_v = 1; is_vec = 1; vop = VOP_SMUL; end
-      OP_VBCAST:begin need_sa = 1; wr_v = 1; is_vec = 1; vop = VOP_SHUF; shuf = SHUF_BCAST; end
-      OP_VSLIDE:begin need_va = 1; need_sb = 1; wr_v = 1; is_vec = 1; vop = VOP_SHUF; shuf = SHUF_SLIDE; end
-      OP_VPERM: begin need_va = 1; need_vb = 1; wr_v = 1; is_vec = 1; vop = VOP_SHUF; shuf = SHUF_PERM; end
-      OP_VACLR: begin is_vec = 1; vop = VOP_ACLR; end
-      OP_VMAC:  begin need_va = 1; need_vb = 1; is_vec = 1; vop = VOP_MAC;  end
-      OP_VMSU:  begin need_va = 1; need_vb = 1; is_vec = 1; vop = VOP_MSU;  end
-      OP_VSMAC: begin need_va = 1; need_sb = 1; is_vec = 1; vop = VOP_SMAC; end
-      OP_VEMAC: begin need_va = 1; need_vb = 1; is_vec = 1; vop = VOP_EMAC; end
-      OP_VRDACC:begin wr_v = 1; is_vec = 1; vop = VOP_RDACC; end
-      OP_VDOT:  begin need_va = 1; need_vb = 1; wr_sred = 1; is_vec = 1; vop = VOP_DOT;  end
-      OP_VRSUM: begin wr_sred = 1; is_vec = 1; vop = VOP_RSUM; end
-      OP_DMARD, OP_DMAWR: begin need_sa = 1; need_sb = 1; need_sc = 1; end
-      default:  legal = 1'b0;                    // includes VLDS / VSTS in version 1
-    endcase
-  end
+  // ---------------------------------------------------------- scoreboard
+  logic [2:0] vcnt [0:15];
+  logic [2:0] scnt [0:15];
+
+  wire src_busy =
+      (di.need_va && vcnt[di_a] != 0) || (di.need_vb && vcnt[di_b] != 0) ||
+      (di.need_vd && vcnt[di_d] != 0) ||
+      (di.need_sa && scnt[di_a] != 0) || (di.need_sb && scnt[di_b] != 0) ||
+      (di.need_sc && scnt[di_c] != 0) || (di.need_sd && scnt[di_d] != 0);
+  wire dst_busy = (di.wr_v && vcnt[di_d] != 0) || ((di.wr_s || di.wr_sred) && scnt[di_d] != 0);
+
+  // ------------------------------------------------------------- DMA
+  logic [3:0] rd_out, wr_out;                       // commands sent, not finished
+  wire rr_dmard = rr_valid && rr_ir[31:26] == OP_DMARD;
+  wire rr_dmawr = rr_valid && rr_ir[31:26] == OP_DMAWR;
+  wire dma_rd_busy = (rd_out != 0) || rr_dmard;
+  wire dma_wr_busy = (wr_out != 0) || rr_dmawr;
+
+  wire dma_wait_blk = (ir[31:26] == OP_DMAWAIT) &&
+                      ((ir[0] && dma_rd_busy) || (ir[1] && dma_wr_busy));
+  wire dma_q_blk    = di.is_dma && (!dma_cmd_ready || (rr_valid && dr.is_dma));
+
+  wire waiting = src_busy || dst_busy || dma_wait_blk || dma_q_blk;
+  wire in_run  = (state == S_RUN);
+  wire issue   = in_run && !waiting;               // fast: drives the fetch
 
   // ===========================================================================
-  // Scalar register file s0-s15 (s0 is always 0)
-  //   write port 1: post-increment of a base register, at issue
+  //                                  RR STAGE
+  // ===========================================================================
+  wire [3:0]  fd   = rr_ir[25:22];
+  wire [3:0]  fa   = rr_ir[21:18];
+  wire [3:0]  fb   = rr_ir[17:14];
+  wire [3:0]  fc   = rr_ir[13:10];
+  wire [4:0]  fsh  = rr_ir[9:5];
+  wire        fz   = rr_ir[0];
+  wire        fp   = rr_ir[17];
+  wire [5:0]  rop  = rr_ir[31:26];
+  wire [31:0] imm18 = {{14{rr_ir[17]}}, rr_ir[17:0]};
+  wire [31:0] off17 = {{15{rr_ir[16]}}, rr_ir[16:0]};
+
+  // ---------------------------------------- scalar register file s0-s15
+  //   write port 1: post-increment of a base register (end of RR)
   //   write port 2: scalar pipeline write-back (ALU, SMUL, SLD)
   //   write port 3: VDOT / VRSUM result from the adder tree
   //   Ports 2 and 3 bypass into the read ports (write-through).
-  // ===========================================================================
   logic [31:0] sreg [0:15];
-
   logic        wb_we;   logic [3:0] wb_rd;   logic [31:0] wb_res;
   logic        red_we;  logic [3:0] red_sd;  logic [31:0] red_data;
   logic        pi_we;   logic [3:0] pi_rd;   logic [31:0] pi_val;
 
-  // Read ports with write-through bypass. Written as plain logic (not a
-  // function) so simulation re-evaluates them whenever any input changes.
   logic [31:0] rs_a, rs_b, rs_c, rs_d;
   logic [3:0]  rsel [0:3];
   logic [31:0] rval [0:3];
@@ -222,150 +275,148 @@ module simd_core
   end
   assign rs_a = rval[0];  assign rs_b = rval[1];  assign rs_c = rval[2];  assign rs_d = rval[3];
 
-  // ===========================================================================
-  // Scoreboard
-  // ===========================================================================
-  logic [2:0] vcnt [0:15];
-  logic [2:0] scnt [0:15];
+  // ------------------------------------------ addresses and checks
+  mem_op_t rmop;
+  always_comb rmop = mem_op_t'(dr.mop);
 
-  wire src_busy =
-      (need_va && vcnt[fa] != 0) || (need_vb && vcnt[fb] != 0) || (need_vd && vcnt[fd] != 0) ||
-      (need_sa && scnt[fa] != 0) || (need_sb && scnt[fb] != 0) ||
-      (need_sc && scnt[fc] != 0) || (need_sd && scnt[fd] != 0);
-  wire dst_busy = (wr_v && vcnt[fd] != 0) || ((wr_s || wr_sred) && scnt[fd] != 0);
-
-  // ===========================================================================
-  // DMA bookkeeping: commands issued but not finished, per direction
-  // ===========================================================================
-  logic [3:0] rd_out, wr_out;
-  wire  dma_rd_busy = (rd_out != 0);
-  wire  dma_wr_busy = (wr_out != 0);
-
-  // ===========================================================================
-  // Address calculation and checks (ID)
-  // ===========================================================================
+  wire        rvec    = (rmop == MEM_VLD || rmop == MEM_VST);
   wire [31:0] ea      = rs_a + off17;                       // element address
   wire        ea_oob  = (ea >= DEPTH);                       // also catches negative
-  wire        ea_mis  = (mop == MEM_VLD || mop == MEM_VST) && (ea[LB-1:0] != '0);
-  wire [31:0] pi_next = rs_a + ((mop == MEM_VLD || mop == MEM_VST) ? N : 1);
+  wire        ea_mis  = rvec && (ea[LB-1:0] != '0);
+  wire [31:0] pi_next = rs_a + (rvec ? N : 1);
 
-  // DMA: DDR address 16-byte aligned, length a multiple of one row (2N bytes),
-  // DMEM address a multiple of N, and the block must fit in DMEM.
-  wire [31:0] dma_elems = rs_c >> 1;
-  wire        dma_mis   = (rs_a[3:0] != 4'd0) || (rs_c[LB:0] != '0) || (rs_b[LB-1:0] != '0);
-  wire        dma_oob   = (rs_b >= DEPTH) || (rs_c[31]) || ((rs_b + dma_elems) > DEPTH);
+  // DMA: DDR address 16-byte aligned, length a whole number of rows (2N
+  // bytes), DMEM address a multiple of N, and the block must fit in DMEM.
+  wire        dma_mis = (rs_a[3:0] != 4'd0) || (rs_c[LB:0] != '0) || (rs_b[LB-1:0] != '0);
+  //   (narrow adders on purpose: this sits in the RR critical path)
+  //   bytes up to 2*DEPTH are legal (the whole memory in one transfer)
+  wire        dma_oob = (rs_b[31:DMEM_AW] != '0) || (rs_c[31:DMEM_AW+2] != '0) ||
+                        ({2'b00, rs_b[DMEM_AW-1:0]} + {1'b0, rs_c[DMEM_AW+1:1]} > (DMEM_AW+2)'(DEPTH));
+
+  // ------------------------------------------ branches and LOOP count
+  wire br_taken = (rop == OP_JMP) ||
+                  (rop == OP_BEQ && rs_d == rs_a) ||
+                  (rop == OP_BNE && rs_d != rs_a) ||
+                  (rop == OP_BLT && $signed(rs_d) < $signed(rs_a));
+  wire [IMEM_AW:0] br_tgt   = {1'b0, rr_pc} + 1'b1 + imm18[IMEM_AW:0];
+  wire             cnt_pos  = !rs_a[31] && (rs_a != 0);       // LOOP count > 0
+  wire [IMEM_AW:0] skip_tgt = {1'b0, rr_pc} + 1'b1 + rr_ir[IMEM_AW-1:0];
+
+  logic [1:0] ldepth;                                         // loop stack depth
+
+  wire redirect_br   = rr_valid && dr.is_branch && br_taken;
+  wire redirect_skip = rr_valid && dr.is_loop && !cnt_pos;
+  wire redirect      = redirect_br || redirect_skip;
+  wire [IMEM_AW:0] redirect_tgt = redirect_br ? br_tgt : skip_tgt;
+
+  // ------------------------------------------------------- exceptions
+  logic [3:0] exc;
+  always_comb begin
+    exc = 4'd0;
+    if (!dr.legal)                              exc = E_ILLEGAL;
+    else if (dr.is_mem && ea_mis)               exc = E_MISALIGNED;
+    else if (dr.is_mem && ea_oob)               exc = E_DMEM_RANGE;
+    else if (dr.is_dma && dma_mis)              exc = E_MISALIGNED;
+    else if (dr.is_dma && dma_oob)              exc = E_DMEM_RANGE;
+    else if (dr.is_loop && cnt_pos && ldepth == 2'd2) exc = E_LOOP_DEPTH;
+    else if (redirect && redirect_tgt[IMEM_AW]) exc = E_IMEM_RANGE;
+    else if (!redirect && rr_npc_ovf)           exc = E_IMEM_RANGE;
+  end
+
+  wire raise = rr_valid && (exc != 0);
+  wire go    = rr_valid && !raise;                 // the RR instruction executes
 
   // ===========================================================================
-  // Branches and the LOOP stack (2 levels)
+  //                 ID: next PC, with the LOOP stack (2 levels)
   // ===========================================================================
-  logic [1:0]         ldepth;
   logic [IMEM_AW-1:0] lstart [0:1];
   logic [IMEM_AW-1:0] lend   [0:1];
   logic [31:0]        lcnt   [0:1];
 
-  wire [IMEM_AW:0] pc_inc   = {1'b0, pc_d} + 1'b1;
-  wire [IMEM_AW:0] br_tgt   = {1'b0, pc_d} + 1'b1 + imm18[IMEM_AW:0];
-  wire             br_taken = (op == OP_JMP) ||
-                              (op == OP_BEQ && rs_d == rs_a) ||
-                              (op == OP_BNE && rs_d != rs_a) ||
-                              (op == OP_BLT && $signed(rs_d) < $signed(rs_a));
+  // A LOOP in RR is pushed at the end of this clock. Its body may already be
+  // in ID (a 1-instruction body), so ID looks at the stack WITH that entry:
+  // the "view". (Only loop-related conditions here: keeps this path short.)
+  wire push_now = rr_valid && dr.is_loop && cnt_pos && (ldepth != 2'd2);
 
-  logic [IMEM_AW:0]   npc;              // next PC (one extra bit: overflow check)
-  logic [1:0]         ldepth_n;
-  logic [IMEM_AW-1:0] lstart_n [0:1];
-  logic [IMEM_AW-1:0] lend_n   [0:1];
-  logic [31:0]        lcnt_n   [0:1];
-  logic               loop_ovf;
+  logic [1:0]         v_depth;
+  logic [IMEM_AW-1:0] v_start [0:1];
+  logic [IMEM_AW-1:0] v_end   [0:1];
+  logic [31:0]        v_cnt   [0:1];
 
   always_comb begin
-    npc      = pc_inc;
-    ldepth_n = ldepth;
+    v_depth = ldepth;
     for (int k = 0; k < 2; k++) begin
-      lstart_n[k] = lstart[k];  lend_n[k] = lend[k];  lcnt_n[k] = lcnt[k];
+      v_start[k] = lstart[k];  v_end[k] = lend[k];  v_cnt[k] = lcnt[k];
     end
-    loop_ovf = 1'b0;
+    if (push_now) begin
+      v_start[ldepth[0]] = rr_pc + 1'b1;
+      v_end[ldepth[0]]   = rr_pc + rr_ir[IMEM_AW-1:0];
+      v_cnt[ldepth[0]]   = rs_a;
+      v_depth            = ldepth + 1'b1;
+    end
+  end
 
-    if (is_branch && br_taken) begin
-      npc = br_tgt;
-    end else if (op == OP_LOOP) begin
-      if ($signed(rs_a) <= 0) begin
-        npc = pc_inc + ir[IMEM_AW-1:0];                  // count 0: skip the body
-      end else if (ldepth == 2'd2) begin
-        loop_ovf = 1'b1;
+  wire [IMEM_AW:0] pc_inc = {1'b0, pc_d} + 1'b1;
+
+  logic [IMEM_AW:0]   npc;
+  logic [1:0]         n_depth;                    // loop stack after this clock
+  logic [IMEM_AW-1:0] n_start [0:1];
+  logic [IMEM_AW-1:0] n_end   [0:1];
+  logic [31:0]        n_cnt   [0:1];
+  logic               id_loop_end;
+
+  always_comb begin
+    npc     = pc_inc;
+    n_depth = v_depth;
+    for (int k = 0; k < 2; k++) begin
+      n_start[k] = v_start[k];  n_end[k] = v_end[k];  n_cnt[k] = v_cnt[k];
+    end
+    id_loop_end = 1'b0;
+    // end of the innermost loop body? (not for LOOP / branches themselves)
+    if (!di.is_loop && !di.is_branch && v_depth != 0 && pc_d == v_end[v_depth - 1]) begin
+      id_loop_end = 1'b1;
+      if (v_cnt[v_depth - 1] > 1) begin
+        npc = {1'b0, v_start[v_depth - 1]};
+        n_cnt[v_depth - 1] = v_cnt[v_depth - 1] - 1;
       end else begin
-        lstart_n[ldepth[0]] = pc_inc[IMEM_AW-1:0];      // ldepth is 0 or 1 here
-        lend_n[ldepth[0]]   = pc_d + ir[IMEM_AW-1:0];
-        lcnt_n[ldepth[0]]   = rs_a;
-        ldepth_n         = ldepth + 1'b1;
-      end
-    end else begin
-      // end of the innermost loop body?
-      if (ldepth != 0 && pc_d == lend[ldepth - 1]) begin
-        if (lcnt[ldepth - 1] > 1) begin
-          npc = {1'b0, lstart[ldepth - 1]};
-          lcnt_n[ldepth - 1] = lcnt[ldepth - 1] - 1;
-        end else begin
-          ldepth_n = ldepth - 1'b1;                      // inner loop finished
-          // the outer loop may end on the same instruction
-          if (ldepth == 2'd2 && pc_d == lend[0]) begin
-            if (lcnt[0] > 1) begin
-              npc = {1'b0, lstart[0]};
-              lcnt_n[0] = lcnt[0] - 1;
-            end else begin
-              ldepth_n = 2'd0;
-            end
+        n_depth = v_depth - 1'b1;                       // inner loop finished
+        if (v_depth == 2'd2 && pc_d == v_end[0]) begin  // outer ends here too
+          if (v_cnt[0] > 1) begin
+            npc = {1'b0, v_start[0]};
+            n_cnt[0] = v_cnt[0] - 1;
+          end else begin
+            n_depth = 2'd0;
           end
         end
       end
     end
   end
 
-  // ===========================================================================
-  // Issue decision
-  // ===========================================================================
-  wire dma_wait_blk = (op == OP_DMAWAIT) &&
-                      ((ir[0] && dma_rd_busy) || (ir[1] && dma_wr_busy));
-  wire dma_q_blk    = (op == OP_DMARD || op == OP_DMAWR) && !dma_cmd_ready;
-
-  wire hazard   = src_busy || dst_busy;
-  wire waiting  = hazard || dma_wait_blk || dma_q_blk;
-
-  // exceptions are only judged once the operands are ready
-  logic [3:0] exc;
-  always_comb begin
-    exc = 4'd0;
-    if (!legal)                                     exc = E_ILLEGAL;
-    else if (is_mem && ea_mis)                      exc = E_MISALIGNED;
-    else if (is_mem && ea_oob)                      exc = E_DMEM_RANGE;
-    else if ((op == OP_DMARD || op == OP_DMAWR) && dma_mis) exc = E_MISALIGNED;
-    else if ((op == OP_DMARD || op == OP_DMAWR) && dma_oob) exc = E_DMEM_RANGE;
-    else if (loop_ovf)                              exc = E_LOOP_DEPTH;
-    else if (op != OP_HALT && npc[IMEM_AW])         exc = E_IMEM_RANGE;
-  end
-
-  wire in_run   = (state == S_RUN);
-  wire raise    = in_run && !hazard && (exc != 0);
-  wire issue    = in_run && !waiting && (exc == 0);
+  // The ID instruction is accepted into RR ("commit") unless the RR
+  // instruction redirects the program or raises an exception.
+  wire commit = issue && !redirect && !raise;
 
   // ===========================================================================
-  // FSM and fetch control
+  // FSM and fetch
   // ===========================================================================
   always_comb begin
     state_n    = state;
     imem_rd_en = 1'b0;
-    imem_raddr = pc_d;
+    imem_raddr = npc[IMEM_AW-1:0];
     unique case (state)
       S_IDLE:  if (start) state_n = S_INIT;
       S_INIT:  begin imem_rd_en = 1'b1; imem_raddr = pc_start; state_n = S_RUN; end
       S_RUN: begin
-        if (dma_err)                 state_n = S_ERROR;
-        else if (raise)              state_n = S_ERROR;
-        else if (issue) begin
-          if (op == OP_HALT)         state_n = S_DRAIN;
-          else begin imem_rd_en = 1'b1; imem_raddr = npc[IMEM_AW-1:0]; end
+        if (dma_err || raise)            state_n = S_ERROR;
+        else if (commit && di.is_halt)   state_n = S_DRAIN;
+        if (redirect) begin
+          imem_rd_en = 1'b1;
+          imem_raddr = redirect_tgt[IMEM_AW-1:0];
+        end else if (issue) begin
+          imem_rd_en = 1'b1;
         end
       end
-      S_DRAIN: if (dma_err) state_n = S_ERROR; else if (drain_cnt == 0) state_n = S_DONE;
+      S_DRAIN: if (dma_err || raise) state_n = S_ERROR; else if (drain_cnt == 0) state_n = S_DONE;
       S_DONE:  state_n = S_IDLE;
       S_ERROR: state_n = S_IDLE;
       default: state_n = S_IDLE;
@@ -378,36 +429,54 @@ module simd_core
       drain_cnt <= '0;
       err_code  <= '0;
       err_pc    <= '0;
+      rr_valid  <= 1'b0;
     end else begin
       state <= state_n;
-      if (state == S_INIT)                        pc_d <= pc_start;
-      else if (issue && op != OP_HALT)            pc_d <= npc[IMEM_AW-1:0];
-      // DRAIN: 8 clocks covers the longest result (VDOT/VRSUM, 7 clocks)
-      if (issue && op == OP_HALT)                 drain_cnt <= 4'd8;
-      else if (drain_cnt != 0)                    drain_cnt <= drain_cnt - 1'b1;
-      if (raise) begin err_code <= exc;   err_pc <= pc_d; end
-      else if (in_run && dma_err) begin err_code <= E_DMA; err_pc <= pc_d; end
-      else if (state == S_DRAIN && dma_err) begin err_code <= E_DMA; err_pc <= pc_d; end
+
+      // PC of the instruction that will be in ID next clock
+      if (state == S_INIT)        pc_d <= pc_start;
+      else if (in_run && redirect) pc_d <= redirect_tgt[IMEM_AW-1:0];
+      else if (issue)             pc_d <= npc[IMEM_AW-1:0];
+
+      // ID -> RR
+      rr_valid <= (state == S_INIT) ? 1'b0 : (commit && !di.is_halt);
+      if (issue) begin
+        rr_ir      <= ir;
+        rr_pc      <= pc_d;
+        rr_npc_ovf <= npc[IMEM_AW] && !di.is_halt && !di.is_branch && !di.is_loop;
+      end
+
+      // DRAIN: 9 clocks covers the longest result (VDOT/VRSUM) after RR
+      if (commit && di.is_halt)   drain_cnt <= 4'd9;
+      else if (drain_cnt != 0)    drain_cnt <= drain_cnt - 1'b1;
+
+      if (raise) begin
+        err_code <= exc;    err_pc <= rr_pc;
+      end else if ((in_run || state == S_DRAIN) && dma_err) begin
+        err_code <= E_DMA;  err_pc <= rr_pc;
+      end
     end
   end
 
-  assign busy = (state != S_IDLE);
-  assign done = (state == S_DONE);
-  assign err  = (state == S_ERROR);
-  assign retire = issue;
+  assign busy   = (state != S_IDLE);
+  assign done   = (state == S_DONE);
+  assign err    = (state == S_ERROR);
+  assign retire = go;
 
   // ===========================================================================
-  // Loop stack, scoreboard, DMA counters, scalar registers
+  // Loop stack, scoreboard, DMA counters
   // ===========================================================================
   always_ff @(posedge clk) begin
     if (!rst_n || state == S_INIT) begin
       ldepth <= '0;
-    end else if (issue) begin
-      ldepth <= ldepth_n;
+    end else if (in_run || state == S_DRAIN) begin
+      // the RR push (if any) always happens; ID's loop-end update only if
+      // the ID instruction is accepted
+      ldepth <= commit ? n_depth : (raise ? ldepth : v_depth);
       for (int k = 0; k < 2; k++) begin
-        lstart[k] <= lstart_n[k];
-        lend[k]   <= lend_n[k];
-        lcnt[k]   <= lcnt_n[k];
+        lstart[k] <= commit ? n_start[k] : v_start[k];
+        lend[k]   <= commit ? n_end[k]   : v_end[k];
+        lcnt[k]   <= commit ? n_cnt[k]   : v_cnt[k];
       end
     end
   end
@@ -418,11 +487,11 @@ module simd_core
         vcnt[r] <= '0;
         scnt[r] <= '0;
       end else begin
-        if (issue && wr_v && fd == r)                   vcnt[r] <= 3'd3;
-        else if (vcnt[r] != 0)                          vcnt[r] <= vcnt[r] - 1'b1;
-        if (issue && wr_s && fd == r && r != 0)         scnt[r] <= 3'd3;
-        else if (issue && wr_sred && fd == r && r != 0) scnt[r] <= 3'd6;
-        else if (scnt[r] != 0)                          scnt[r] <= scnt[r] - 1'b1;
+        if (commit && di.wr_v && di_d == r)                      vcnt[r] <= 3'd3;
+        else if (vcnt[r] != 0)                                   vcnt[r] <= vcnt[r] - 1'b1;
+        if (commit && di.wr_s && di_d == r && r != 0)            scnt[r] <= 3'd3;
+        else if (commit && di.wr_sred && di_d == r && r != 0)    scnt[r] <= 3'd6;
+        else if (scnt[r] != 0)                                   scnt[r] <= scnt[r] - 1'b1;
       end
     end
   end
@@ -432,13 +501,15 @@ module simd_core
       rd_out <= '0;
       wr_out <= '0;
     end else begin
-      rd_out <= rd_out + 4'(issue && op == OP_DMARD) - 4'(dma_done_rd);
-      wr_out <= wr_out + 4'(issue && op == OP_DMAWR) - 4'(dma_done_wr);
+      rd_out <= rd_out + 4'(go && rop == OP_DMARD) - 4'(dma_done_rd);
+      wr_out <= wr_out + 4'(go && rop == OP_DMAWR) - 4'(dma_done_wr);
     end
   end
 
-  // post-increment (write port 1)
-  assign pi_we  = issue && is_mem && fp && (fa != 4'd0);
+  // ===========================================================================
+  // Scalar register file writes
+  // ===========================================================================
+  assign pi_we  = go && dr.is_mem && fp && (fa != 4'd0);
   assign pi_rd  = fa;
   assign pi_val = pi_next;
 
@@ -469,9 +540,9 @@ module simd_core
 
   logic [31:0] alu;
   always_comb begin
-    unique case (op)
+    unique case (rop)
       OP_SLI:   alu = imm18;
-      OP_SLUI:  alu = {ir[15:0], rs_d[15:0]};
+      OP_SLUI:  alu = {rr_ir[15:0], rs_d[15:0]};
       OP_SADD:  alu = rs_a + rs_b;
       OP_SSUB:  alu = rs_a - rs_b;
       OP_SADDI: alu = rs_a + imm18;
@@ -493,7 +564,7 @@ module simd_core
     if (!rst_n) begin
       s1_we <= 0; s2_we <= 0; s3_we <= 0; s4_we <= 0;
     end else begin
-      s1_we <= issue && wr_s && (fd != 4'd0);
+      s1_we <= go && dr.wr_s && (fd != 4'd0);
       s2_we <= s1_we;  s3_we <= s2_we;  s4_we <= s3_we;
     end
   end
@@ -502,8 +573,8 @@ module simd_core
     // EX1
     s1_rd  <= fd;
     s1_res <= alu;
-    s1_mul <= (op == OP_SMUL);
-    s1_ld  <= (op == OP_SLD);
+    s1_mul <= (rop == OP_SMUL);
+    s1_ld  <= (rop == OP_SLD);
     s1_sh  <= fsh;
     s1_ma  <= sat16(rs_a);
     s1_mb  <= sat16(rs_b);
@@ -525,34 +596,41 @@ module simd_core
   assign wb_res = s4_res;
 
   // ===========================================================================
-  // Vector datapath and load/store unit
+  // Vector datapath and load/store unit (driven from RR)
   // ===========================================================================
   logic [N*W-1:0] st_row, ld_row;
   logic [31:0]    ld_scalar;
   logic           vdp_sat;
   logic           vrf_we;   logic [3:0] vrf_widx;  logic [N*W-1:0] vrf_wrow;
 
-  wire      v_issue = issue && is_vec;
+  wire      v_go = go && dr.is_vec;
   pe_ctrl_t v_ctrl;
-  assign v_ctrl = v_issue ? vop_ctrl(vop, fsh, fz) : PE_NOP;
+  always_comb begin
+    // operand selects come straight from the decoder; only the write
+    // enables depend on whether the instruction really executes
+    v_ctrl       = vop_ctrl(vop_t'(dr.vop), fsh, fz);
+    v_ctrl.p_we  = v_ctrl.p_we  && v_go;
+    v_ctrl.vd_we = v_ctrl.vd_we && v_go;
+  end
+
   wire [W-1:0] st_elem = sat16(rs_d);
   mem_op_t     lsu_op;
   always_comb begin
-    if (issue) lsu_op = mop;
-    else       lsu_op = MEM_NONE;
+    if (go) lsu_op = rmop;
+    else    lsu_op = MEM_NONE;
   end
 
   simd_vdp #(.N(N)) u_vdp (
     .clk(clk), .rstn(rst_n), .ce(1'b1),
     .ctrl    (v_ctrl),
-    .va_idx  ((op == OP_VST) ? fd : fa),
+    .va_idx  ((rop == OP_VST) ? fd : fa),
     .vb_idx  (fb),
     .vd_idx  (fd),
     .c_lane  (fc[LB-1:0]),
-    .scalar  ((op == OP_VBCAST) ? rs_a : rs_b),
-    .shuf_op (shuf),
-    .is_load (issue && op == OP_VLD),
-    .red_en  (v_issue && (op == OP_VDOT || op == OP_VRSUM)),
+    .scalar  ((rop == OP_VBCAST) ? rs_a : rs_b),
+    .shuf_op (dr.shuf),
+    .is_load (go && rop == OP_VLD),
+    .red_en  (v_go && (rop == OP_VDOT || rop == OP_VRSUM)),
     .red_sd  (fd),
     .st_row  (st_row),
     .ld_row  (ld_row),
@@ -579,15 +657,15 @@ module simd_core
   // ===========================================================================
   // Outputs: SOUT, saturation, DMA commands
   // ===========================================================================
-  assign res_we   = issue && op == OP_SOUT;
-  assign res_idx  = ir[2:0];
+  assign res_we   = go && rop == OP_SOUT;
+  assign res_idx  = rr_ir[2:0];
   assign res_data = rs_a;
 
-  wire sst_sat = issue && op == OP_SST && ($signed(rs_d) > 32'sd32767 || $signed(rs_d) < -32'sd32768);
+  wire sst_sat = go && rop == OP_SST && ($signed(rs_d) > 32'sd32767 || $signed(rs_d) < -32'sd32768);
   assign sat = vdp_sat || sst_sat;
 
-  assign dma_cmd_valid = issue && (op == OP_DMARD || op == OP_DMAWR);
-  assign dma_cmd_wr    = (op == OP_DMAWR);
+  assign dma_cmd_valid = go && dr.is_dma;
+  assign dma_cmd_wr    = (rop == OP_DMAWR);
   assign dma_cmd_ddr   = rs_a;
   assign dma_cmd_row   = rs_b[DMEM_AW-1:LB];
   assign dma_cmd_rows  = rs_c[LB+1 +: RW+1];          // bytes / (2N)

@@ -96,4 +96,5 @@ over:   BEQ     s6, s0, over     ; not taken (s6 != 0)
         SMUL    s12, s9, s11, 0
         SADD    s12, s12, s10
         SOUT    s12, 7
+        VDOT    s15, v3, v3, 0   ; result nobody reads: HALT must wait for it (DRAIN)
         HALT

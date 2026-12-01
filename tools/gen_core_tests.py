@@ -85,6 +85,21 @@ def main():
     write_test('vector_add', assemble('vector_add'),
                [addr(0), addr(4096), addr(8192), n], img, exp, sat=2)
 
+    # ------------------------------ vector_add with buffers near 4 KB edges
+    # 0xFD0 bytes = 48 bytes before a 4 KB boundary: every DMA must split its
+    # bursts there (an AXI rule), and the buffers are only 16-byte aligned.
+    n = 1000
+    pa, pb, pc = 0x7E8, 0x17F0, 0x27F8          # word offsets (byte 0xFD0, 0x2FE0, 0x4FF0)
+    a = [rnd16() for _ in range(n)]
+    b = [rnd16() for _ in range(n)]
+    img = [0] * (pc + 1024)
+    img[pa:pa + n] = a
+    img[pb:pb + n] = b
+    exp = list(img)
+    exp[pc:pc + n] = R.vector_add(a, b)
+    write_test('vector_add_4k', assemble('vector_add'),
+               [addr(pa), addr(pb), addr(pc), n], img, exp, sat=2)
+
     # --------------------------------------------------------- dot_product
     n = 256
     a = [rnd16() for _ in range(n)]
@@ -134,6 +149,16 @@ def main():
           f'{10 * math.log10(err_out / (n / 2)):.1f} dB after cancelling (2nd half)')
     print(f'    LMS: final weights {[round(v / 32768, 3) for v in w[:4]]} vs h = {h}')
 
+    # ------------------------------------------------------------ dma_copy
+    nbytes = 32768                                # the whole Local Data Memory
+    src = [rnd16() for _ in range(nbytes // 2)]
+    img = [0] * (2 * len(src))
+    img[0:len(src)] = src
+    exp = list(img)
+    exp[len(src):] = src
+    write_test('dma_copy', assemble('dma_copy'),
+               [addr(0), 0, addr(len(src)), nbytes], img, exp, sat=0)
+
     # ------------------------------------------------------------ isa_test
     res = [0x12345678, 15, 120, -12288, -49152, 33544, 648, 1681092]
     write_test('isa_test', assemble('isa_test'), [], [0] * 8, [0] * 8,
@@ -142,7 +167,7 @@ def main():
     # ---------------------------------------------------------- exceptions
     for name, code, pc in (('exc_illegal', 1, 2), ('exc_misaligned', 2, 1),
                            ('exc_range', 3, 2), ('exc_loopdepth', 6, 3),
-                           ('exc_dma', 2, 3)):
+                           ('exc_dma', 2, 3), ('exc_store', 3, 2)):
         write_test(name, assemble(name), [], [0] * 8, [0] * 8,
                    err_code=code, err_pc=pc, sat=2)
 
