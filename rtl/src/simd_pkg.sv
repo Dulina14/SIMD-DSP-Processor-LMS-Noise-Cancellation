@@ -53,6 +53,11 @@ package simd_pkg;
   // A bubble: changes nothing. The Control Unit sends this when ID stalls.
   localparam pe_ctrl_t PE_NOP = '0;
 
+  // ------------------------------------------ load/store unit operations
+  typedef enum logic [2:0] {
+    MEM_NONE, MEM_VLD, MEM_VST, MEM_SLD, MEM_SST
+  } mem_op_t;
+
   // --------------------------------------- lane shuffle network (shuf_op)
   localparam logic [1:0] SHUF_NONE  = 2'd0;
   localparam logic [1:0] SHUF_SLIDE = 2'd1;  // vd = [s, va0 .. va(N-2)]
