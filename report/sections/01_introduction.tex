@@ -1,0 +1,49 @@
+\section{Introduction}
+
+Adaptive filters, matrix products, correlations and dot products spend nearly all their time in one
+operation: multiply two numbers and add the product to a running sum. A general-purpose processor
+performs these one after another. A \emph{SIMD} (single instruction, multiple data) processor issues one
+instruction that operates on several data elements at once, so a single vector multiply-accumulate does
+the work of many scalar ones.
+
+The project brief asks for a configurable SIMD processor array on an FPGA-based SoC that:
+\begin{itemize}
+  \item implements an ISA supporting scalar, vector and matrix arithmetic (addition, subtraction,
+        multiplication, scaling, element-wise multiplication, dot and cross products, matrix--vector and
+        matrix--matrix multiplication, and transpose), composable into kernels such as LMS filtering;
+  \item contains two or more processing elements and is coupled to the application processor of the SoC,
+        which programs the instructions (through OCM or AXI-GP) and the input data;
+  \item shares data with the application processor through main memory using DMA;
+  \item uses interrupts to signal completion or exceptions.
+\end{itemize}
+
+\subsection*{What was built}
+\begin{itemize}
+  \item A \textbf{41-instruction ISA} with 32-bit fixed-length encodings in four formats, 16 vector and 16
+        scalar registers, Q1.15 arithmetic with rounding and saturation, zero-overhead hardware loops and
+        DMA instructions (\cref{sec:isa}).
+  \item A \textbf{pipelined microarchitecture} (IF--ID--RR--EX1--EX2--WB) with eight processing elements, a
+        reduction adder tree, a lane-shuffle network, an 8-bank local data memory, a scoreboard and an
+        AXI4 DMA engine (\cref{sec:uarch}). The lane count $N$ is a parameter.
+  \item \textbf{Synthesizable SystemVerilog RTL} with static timing analysis and one pipelining
+        optimisation driven by it (\cref{sec:rtl}).
+  \item A \textbf{verification environment}: an assembler, bit-exact reference models, seven
+        self-checking testbenches, mutation testing and an AXI protocol checker (\cref{sec:verif}).
+  \item The \textbf{SoC} on the Zybo Z7-10 (Zynq-7010), a bare-metal \textbf{C driver}, on-board tests and an
+        \textbf{LMS noise-cancellation demo} (\cref{sec:soc,sec:results}).
+\end{itemize}
+
+\subsection*{Design history}
+The first concept was a fixed-function accelerator for $Y = K\cdot X + A$ on INT8 data, with a separate
+accumulator block, four DMA engines on four HP ports and a ``DMA controller'' that walked through matrix
+tiles. Review against the brief and feedback from the lecturer led to a programmable processor instead:
+\begin{itemize}
+  \item \emph{``Remove the accumulator; the SIMD processor itself can add the matrices.''} The bias add is
+        an ordinary \code{VADD}, and each lane's running sum lives in its own PE.
+  \item \emph{``There is no separate thing called a DMA controller.''} The DMA engine only moves data; the
+        \emph{program} decides what to move with \code{DMARD}, \code{DMAWR} and \code{DMAWAIT}, so tiling
+        a large problem is just a loop.
+  \item INT8 was too coarse for LMS weights and step sizes; the data type became 16-bit Q1.15 with 48-bit
+        accumulators. One 64-bit HP port replaced four, since AXI read and write channels already run in
+        parallel and pairs of HP ports share a DDR port anyway.
+\end{itemize}

@@ -1,0 +1,41 @@
+\section{Limitations and future work}
+\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Strided memory access.} \code{VLDS} and \code{VSTS} are specified but not implemented in
+        version 1 (they raise ILLEGAL\_OP), so matrix transpose is not yet available in hardware. They need a
+        multi-cycle load/store sequence, because the $N$ elements of a column fall in different rows.
+  \item \textbf{Forwarding.} Results are only available through the register files, so dependent
+        instructions wait 3 clocks (\cref{fig:stalls}). Forwarding from EX2 would bring the LMS loop from
+        29 towards about 15 clocks per sample.
+  \item \textbf{Clock frequency.} The design meets 50\,MHz in the SoC; the out-of-context estimate is
+        72\,MHz. The next step is to remove the loop-count bypass (\cref{sec:rtl}); after that, the 48-bit
+        accumulate could be moved into the DSP48E1 by instantiating it with a dynamic OPMODE, which would
+        also save about 800 LUTs.
+  \item \textbf{DMA.} One burst in flight at a time; several outstanding bursts would raise bandwidth. The
+        engine needs $N \ge 4$.
+  \item \textbf{Branches.} A branch must not be the last instruction of a \code{LOOP} body.
+  \item \textbf{Longer filters.} Filters longer than $N$ taps need the delay line to span several vector
+        registers, which needs an instruction to move one lane into a scalar register (proposed:
+        \code{VEXT}).
+  \item \textbf{Long signals.} Each LMS run handles up to 4{,}096 samples and restarts the weights. A second
+        entry point (via PC\_START) that skips the weight initialisation would let the ARM stream longer
+        signals block by block, with double buffering through the DMA.
+\end{itemize}
+
+\section{Conclusion}
+
+A programmable 8-lane SIMD processor with its own 41-instruction ISA was designed, implemented in
+synthesizable SystemVerilog, verified, and integrated with the ARM processor of a Zynq-7010. The design
+moves from the first fixed-function accelerator to a processor in which the program, not dedicated
+hardware, controls data movement and computation: the bias addition is an ordinary vector instruction and
+the DMA engine only executes the transfers the program requests. All operations required by the brief
+map onto the ISA, and the LMS noise canceller runs in nine instructions per sample with zero-overhead
+loops.
+
+The verification combined bit-exact reference models, constrained-random instruction streams, mutation
+testing and an AXI protocol checker, and found real problems in both the design and the testbenches.
+Static timing analysis located a critical path through the decode stage; a register-read pipeline stage
+raised the estimated maximum clock from 65 to 72\,MHz without changing the cycle count, and the complete
+SoC meets timing at 50\,MHz. Measuring where the cycles go showed that the LMS loop is limited by its
+dependency chain rather than by the arithmetic, which makes operand forwarding the most valuable next step.

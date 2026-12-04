@@ -1,0 +1,46 @@
+\section{Background}
+
+\subsection{LMS adaptive noise cancellation}
+\label{sec:lms}
+
+The application follows the adaptive noise canceller reviewed by Jain and Beniwal~\cite{jain}, based on
+the LMS algorithm of Widrow and Hoff~\cite{widrow}. A primary sensor picks up the wanted signal plus noise,
+$d(n) = s(n) + v(n)$. A reference sensor picks up noise $u(n)$ that is correlated with $v(n)$ but contains
+no signal. An adaptive FIR filter with $L$ weights shapes the reference into an estimate of the noise,
+which is subtracted:
+\begin{align}
+  \mathbf{x}(n) &= [\,u(n),\,u(n-1),\,\dots,\,u(n-L+1)\,]^{T} \\
+  y(n) &= \mathbf{w}^{T}(n)\,\mathbf{x}(n) \\
+  e(n) &= d(n) - y(n) \\
+  \mathbf{w}(n+1) &= \mathbf{w}(n) + 2\mu\, e(n)\, \mathbf{x}(n)
+\end{align}
+The error $e(n)$ is both the cleaned output and the signal that drives adaptation: minimising its power
+minimises the residual noise, because $s(n)$ is uncorrelated with the reference~\cite{haykin}. The step
+size $\mu$ trades convergence speed against stability and steady-state error.
+
+With $L = 8$, each sample needs 8 multiplies and 7 additions for $y(n)$, one subtraction, one multiply for
+$2\mu e(n)$, and 8 multiply-adds for the update: about 33 arithmetic operations. Because $L$ equals the
+lane count, the weight vector and the delay line each fit in a single vector register, and the whole
+update is a handful of vector instructions (\cref{sec:lmsmap}).
+
+\subsection{Q1.15 fixed-point arithmetic}
+
+All vector elements are signed 16-bit numbers read as Q1.15: one sign bit and 15 fraction bits, so a value
+$v$ is stored as $\mathrm{round}(v \cdot 2^{15})$ and the range is $[-1,\,1-2^{-15}]$. The product of two
+Q1.15 numbers is Q2.30, i.e.\ $2^{15}$ times too large; it is brought back by an arithmetic right shift by
+$sh = 15$. The processor rounds half up before shifting and saturates rather than wraps when a result is
+written to a 16-bit element:
+\begin{equation}
+  r = \mathrm{sat}_{16}\!\left( \left( p + 2^{sh-1} \right) \gg sh \right), \qquad
+  \mathrm{sat}_{16}(x) = \min\!\left(\max(x, -2^{15}),\, 2^{15}-1\right).
+\end{equation}
+Saturation matters in signal processing: wrapping turns a large positive value into a large negative one
+(an audible click), while clamping keeps the error small. Every clamp sets a sticky \code{STATUS.SAT} bit.
+The same hardware performs integer arithmetic when $sh = 0$.
+
+\subsection{Platform}
+The Zybo Z7-10 carries a Zynq-7010~\cite{ug585,zybo}: a dual-core ARM Cortex-A9 processing system (PS) at
+667\,MHz with DDR3 memory, and Artix-7-class programmable logic (PL) with 17{,}600 LUTs, 35{,}200
+flip-flops, 60 36-Kb block RAMs and 80 DSP48E1 slices~\cite{ug479}. The PS and PL are connected by
+general-purpose AXI ports (M\_AXI\_GP0, used here for control), high-performance AXI ports
+(S\_AXI\_HP0, used here for DMA into DDR) and fabric interrupt lines (IRQ\_F2P).

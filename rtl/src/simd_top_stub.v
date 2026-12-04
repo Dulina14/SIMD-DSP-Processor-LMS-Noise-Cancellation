@@ -35,7 +35,7 @@ module simd_top_stub #(
   parameter integer STUB_CYCLES    = 1000   // 10 us at 100 MHz
 )(
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi, ASSOCIATED_RESET rstn, FREQ_HZ 100000000" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi, ASSOCIATED_RESET rstn" *)
   input  wire        clk,
   (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rstn RST" *)
   (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)

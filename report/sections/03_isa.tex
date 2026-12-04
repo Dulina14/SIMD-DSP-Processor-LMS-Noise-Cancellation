@@ -1,0 +1,135 @@
+\section{Instruction set architecture}
+\label{sec:isa}
+
+The processor is a load/store SIMD machine. One instruction drives all $N$ lanes; lane $i$ of every vector
+register and every vector operation uses element $i$. The ARM writes the program into the Instruction
+Memory, passes up to fifteen arguments in registers, and starts it; the program moves its own data with DMA
+instructions and halts with an interrupt.
+
+\subsection{Programmer's model}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.21\linewidth}>{\raggedright\arraybackslash}p{0.17\linewidth}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Storage & Size & Holds & Written by \\
+\midrule
+Vector registers v0--v15 & $N\times16$ bits each & one row of $N$ Q1.15 elements & vector instructions, \code{VLD} \\
+Scalar registers s0--s15 & 32 bits each & addresses, counts, single values, dot-product results & scalar instructions; s1--s15 preset from ARG1--15 at START; s0 = 0 \\
+Lane accumulators acc[0..$N{-}1$] & 48 bits each & running sums & multiply-accumulate instructions \\
+Program counter & 10 bits & next instruction & control unit, starts at PC\_START \\
+Instruction Memory & $1024\times32$ bits & the program & the ARM (read-only to the program) \\
+Local Data Memory (DMEM) & $16384\times16$ bits & data tiles, double buffers, results & \code{VST}, \code{SST}, DMA \\
+\bottomrule
+\end{tabularx}
+\caption{Architectural state. Default parameters: $N = 8$ lanes, 16-bit elements.}
+\end{table}
+
+DMEM addresses count 16-bit elements. DMEM is split into $N$ banks with element $e$ in bank $e \bmod N$ at
+row $\lfloor e/N \rfloor$, so a whole vector register is one row and moves in a single access; vector loads
+and stores must therefore be row-aligned. Post-increment addressing (\code{[sX]+}) adds $N$ after a vector
+access and 1 after a scalar one. DDR addresses are 32-bit byte addresses held in scalar registers and used
+only by the DMA instructions.
+
+A 48-bit accumulator holds the sum of up to $2^{17}$ full-scale Q2.30 products without overflow. A design
+consequence documented in \cref{sec:pe}: element-wise arithmetic instructions also pass through the
+accumulator register, so a running sum must be read out with \code{VRDACC} before \code{VADD},
+\code{VMUL} or \code{VDOT} are used.
+
+\subsection{Instruction formats}
+
+All instructions are 32 bits with a 6-bit opcode in bits [31:26]. Register fields are 4 bits and sit in
+the same place in every format, so the decoder can index the register files before it knows the format.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Format & Fields (bit ranges) & Used by \\
+\midrule
+R & op[31:26] d[25:22] a[21:18] b[17:14] c[13:10] sh[9:5] m[4:0] & ALU, MAC, reduction, DMA \\
+I & op[31:26] d[25:22] a[21:18] imm18[17:0] & immediates, \code{LOOP}, \code{SOUT}, \code{DMAWAIT} \\
+M & op[31:26] d[25:22] a[21:18] p[17] off17[16:0] & \code{VLD}, \code{VST}, \code{SLD}, \code{SST} \\
+B & op[31:26] a[25:22] b[21:18] off18[17:0] & \code{BEQ}, \code{BNE}, \code{BLT}, \code{JMP} \\
+\bottomrule
+\end{tabular}
+\caption{Instruction formats. \code{sh} is the right shift after a multiply (15 for Q1.15); \code{m[0]}
+is the \code{.Z} bit (a MAC starts a new sum); \code{p} selects post-increment. Example:
+\code{VDOT s11, v1, v2, 15} encodes as \code{0xC2C481E0}.}
+\end{table}
+
+\subsection{Instructions}
+
+\begin{table}[H]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{4.3cm}X@{}}
+\toprule
+Group & Instructions & Operation (lane $i$; sat = saturate, rnd = round half up) \\
+\midrule
+System, scalar (13) & \code{NOP HALT SOUT SLI SLUI SADD SSUB SMUL SADDI SSRA SSLL SLD SST} &
+  32-bit scalar ALU; \code{SMUL} multiplies two saturated 16-bit operands and shifts; \code{SLD}/\code{SST}
+  move one element; \code{SOUT} writes RESULT0--7 for the ARM; \code{HALT} ends the program. \\
+Control (5) & \code{BEQ BNE BLT JMP LOOP} & PC-relative branches; \code{LOOP sa, len} repeats the next
+  \code{len} instructions \code{sa} times with no branch cost (two nesting levels). \\
+Vector memory (4) & \code{VLD VST VLDS VSTS} & row load/store; strided load/store for columns and transpose. \\
+Vector arithmetic (8) & \code{VADD VSUB VMUL VSADD VSMUL VBCAST VSLIDE VPERM} &
+  $vd_i = \mathrm{sat}(va_i \pm vb_i)$; $vd_i = \mathrm{sat}(\mathrm{rnd}(va_i\, vb_i \gg sh))$; scalar
+  forms broadcast a saturated scalar; \code{VSLIDE} shifts lanes up and inserts a scalar at lane 0 (the FIR
+  delay line); \code{VPERM} gathers $vd_i = va[vb_i \bmod N]$. \\
+Multiply-accumulate (6) & \code{VACLR VMAC VMSU VSMAC VEMAC VRDACC} &
+  $acc_i \mathrel{{+}{=}} va_i\, vb_i$ (or $-$, or $\times$ scalar, or $\times\, vb[c]$ broadcast from one
+  lane); \code{.Z} starts a new sum; \code{VRDACC} writes $\mathrm{sat}(\mathrm{rnd}(acc_i \gg sh))$. \\
+Reduction (2) & \code{VDOT VRSUM} & $sd = \mathrm{sat}_{32}(\mathrm{rnd}(\sum_i va_i vb_i \gg sh))$, or
+  $\sum_i acc_i$, through the adder tree. \\
+DMA (3) & \code{DMARD DMAWR DMAWAIT} & start a DDR$\leftrightarrow$DMEM block copy (address, DMEM address,
+  bytes in scalar registers); wait for reads and/or writes to finish. \\
+\bottomrule
+\end{tabularx}
+\caption{The 41 instructions by group. Full encodings and semantics: \code{docs/ISA\_Specification.md}.}
+\end{table}
+
+\subsection{Coverage of the required operations}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Category & Operation & Implementation \\
+\midrule
+Scalar & add, subtract, multiply & \code{SADD}, \code{SSUB}, \code{SMUL} \\
+Vector & add, subtract & \code{VADD}, \code{VSUB} \\
+       & scalar multiplication & \code{VSMUL} \\
+       & element-wise multiplication & \code{VMUL} \\
+       & dot product & \code{VDOT} ($N$ elements); \code{VMAC} loop + \code{VRSUM} (longer vectors) \\
+       & cross product (3-D) & \code{VPERM} (yzx / zxy shuffles) + \code{VMAC.Z}, \code{VMSU}, \code{VRDACC} \\
+Matrix & add, subtract, scalar multiplication & \code{VADD} / \code{VSUB} / \code{VSMUL} per row inside a \code{LOOP} \\
+       & matrix--vector, matrix--matrix & \code{VEMAC} chain + \code{VRDACC} (\code{matmul\_8x8.s}) \\
+       & transpose & \code{VLD} a row, \code{VSTS} as a column (strided store; not in version 1, \cref{sec:limits}) \\
+Kernels & LMS, covariance, correlation & composed from the above (\code{lms\_anc.s}) \\
+\bottomrule
+\end{tabularx}
+\caption{Mapping of the operations required by the brief onto the ISA.}
+\end{table}
+
+\subsection{Mapping LMS onto the ISA}
+\label{sec:lmsmap}
+
+The noise canceller keeps the weights in \code{v1}, the delay line in \code{v2} and $2\mu$ in \code{s13}
+for the whole run. Each sample is nine instructions inside a hardware loop:
+
+\begin{lstlisting}[language=simdasm]
+        LOOP    s4, 9              ; once per sample, no branch cost
+          SLD    s10, [s5]+        ; u(n) from Local Data Memory
+          VSLIDE v2, v2, s10       ; x = [u(n), u(n-1), ..., u(n-7)]
+          VDOT   s11, v1, v2, 15   ; y(n) = w.x  (8 multiplies + adder tree)
+          SLD    s12, [s6]+        ; d(n)
+          SSUB   s12, s12, s11     ; e(n) = d(n) - y(n)
+          SST    s12, [s7]+        ; store e(n), the cleaned output
+          SMUL   s14, s12, s13, 15 ; g = 2*mu*e(n)
+          VSMUL  v3, v2, s14, 15   ; g*x   (scalar broadcast to all lanes)
+          VADD   v1, v1, v3        ; w = w + g*x  (all 8 weights at once)
+\end{lstlisting}
+
+Before the loop, two \code{DMARD} instructions copy the $u$ and $d$ blocks from DDR into DMEM and
+\code{DMAWAIT} waits for them; afterwards \code{DMAWR} copies the $e$ block back. The 16 instructions used
+are a subset of the 41; the remainder serve the other operations in the brief.

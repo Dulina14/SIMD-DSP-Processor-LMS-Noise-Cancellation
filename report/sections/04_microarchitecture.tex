@@ -1,0 +1,317 @@
+\section{Microarchitecture}
+\label{sec:uarch}
+
+\subsection{System overview}
+
+\Cref{fig:system} shows the processor inside the Zynq. The top level, \code{simd\_top}, has three parts:
+a register block (\code{simd\_csr}) that is the only thing the ARM talks to, the processor core
+(\code{simd\_core}), and a DMA engine (\code{simd\_dma}) that the core drives.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[inner/.style={draw, fill=white, rounded corners=2pt, align=center, font=\scriptsize, minimum height=9mm}]
+  % Zynq PS
+  \node[ext, minimum width=25mm, minimum height=13mm, align=center] (arm) at (0,0) {ARM Cortex-A9\\\scriptsize C driver};
+  \node[ext, minimum width=25mm, minimum height=11mm] (ddr) at (0,-4.2) {DDR3\\\scriptsize memory};
+  \node[draw, dashed, rounded corners, fit=(arm)(ddr), inner sep=3mm, label={[font=\small, anchor=south west]north west:Zynq PS}] {};
+  % register block and DMA
+  \node[blk, minimum width=24mm, minimum height=12mm] (csr) at (4.9,0) {\code{simd\_csr}\\\scriptsize registers, IRQ};
+  \node[blk, minimum width=24mm, minimum height=12mm] (dma) at (4.9,-4.2) {\code{simd\_dma}\\\scriptsize AXI4 master};
+  % core
+  \node[draw, fill=blk, rounded corners=2pt, minimum width=62mm, minimum height=58mm] (core) at (11.2,-2.1) {};
+  \node[font=\small\bfseries, anchor=north] at (core.north) {\code{simd\_core}};
+  \node[inner, minimum width=27mm] (imem) at (9.6,-0.3) {Instruction\\Memory};
+  \node[inner, minimum width=27mm] (cu)   at (12.8,-0.3) {Control Unit\\IF $\cdot$ ID $\cdot$ RR};
+  \node[inner, minimum width=27mm] (sc)   at (9.6,-1.8) {scalar unit\\s0--s15, ALU};
+  \node[inner, minimum width=27mm] (vdp)  at (12.8,-1.8) {vector datapath\\v0--v15, 8 PEs, tree};
+  \node[inner, minimum width=58mm] (lsu)  at (11.2,-3.4) {load/store unit + Local Data Memory\\(8 BRAM banks, port A: core, port B: DMA)};
+  \node[draw, dashed, rounded corners, fit=(csr)(dma)(core), inner sep=3mm, label={[font=\small, anchor=south east]north east:\code{simd\_top} (programmable logic)}] {};
+  % connections
+  \draw[darr] (arm) -- node[lab, above, yshift=1pt]{AXI-Lite (GP0)} (csr);
+  \draw[arr] (csr) -- node[lab, above, yshift=1pt]{START, ARGs} (core.west |- csr);
+  \draw[arr] (csr.south) -- ++(0,-0.9) node[font=\scriptsize, right, yshift=2pt]{program} -| ($(core.west)+(0,1.0)$);
+  \draw[arr] (csr.north) -- ++(0,1.15) -| node[lab, pos=0.25, above]{IRQ\_F2P} (arm.north);
+  \draw[arr] ($(core.west)+(0,-0.9)$) -- ++(-0.9,0) |- node[lab, pos=0.25, left]{DMARD/DMAWR} ($(dma.north)+(0.6,0)$) ;
+  \draw[darr] (dma.east) -- node[lab, above, yshift=1pt]{DMEM rows} (lsu.west |- dma.east);
+  \draw[darr] (dma) -- node[lab, above, yshift=2pt, align=center]{AXI4 (HP0)\\64-bit} (ddr);
+\end{tikzpicture}
+\caption{System overview. The ARM programs the processor through \code{simd\_csr}; the processor moves its
+own data between DDR and its Local Data Memory with the DMA engine and interrupts the ARM when it halts.}
+\label{fig:system}
+\end{figure}
+
+A program run proceeds as follows. The ARM writes the program words into the Instruction Memory window and
+the arguments into ARG1--15, then writes \code{CTRL = IRQ\_EN | START}. In one INIT cycle the core copies
+ARG1--15 into s1--s15 and begins fetching at PC\_START. Instructions flow through the pipeline; \code{DMARD}
+instructions queue block copies that the DMA engine performs in the background; \code{DMAWAIT} holds the
+pipeline until they finish. \code{HALT} stops fetching, a DRAIN phase lets the pipelines empty, and the
+register block sets \code{STATUS.DONE} and raises the level-sensitive interrupt, which the ARM clears by
+writing 1 to the bit.
+
+\subsection{Pipeline}
+\label{sec:pipe}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[stage/.style={blk, minimum width=21mm, minimum height=19mm, text width=19mm, font=\scriptsize}]
+  \node[stage] (if) {\textbf{IF}\\[2pt] Instruction Memory read (BRAM)};
+  \node[stage, right=3mm of if] (id) {\textbf{ID}\\[2pt] decode, scoreboard, issue, next PC + LOOP};
+  \node[stage, right=3mm of id] (rr) {\textbf{RR}\\[2pt] read s-regs, address, exceptions, branch};
+  \node[stage, right=3mm of rr] (ex1) {\textbf{EX1}\\[2pt] multiply (DSP); DMEM address};
+  \node[stage, right=3mm of ex1] (ex2) {\textbf{EX2}\\[2pt] add / accumulate (P); BRAM access};
+  \node[stage, right=3mm of ex2] (wb) {\textbf{WB}\\[2pt] round, saturate, write v/s reg};
+  \foreach \a/\b in {if/id, id/rr, rr/ex1, ex1/ex2, ex2/wb} \draw[arr] (\a) -- (\b);
+  \draw[arr, dashed] (id.north) -- ++(0,5mm) -| node[lab, pos=0.25, above]{next PC (taken LOOP jump-back: no bubble)} (if.north);
+  \draw[arr, dashed] (rr.south) -- ++(0,-5mm) -| node[lab, pos=0.25, below]{redirect: taken branch, LOOP with count 0 (1 bubble)} (if.south);
+  \node[below=12mm of ex2, font=\scriptsize, align=center, draw, dashed, rounded corners=2pt] (tree) {reduction tree: 3 more stages\\(VDOT / VRSUM)};
+  \draw[arr, dashed] (ex2.south) -- (tree.north);
+\end{tikzpicture}
+\caption{The six-stage in-order pipeline (version 2). One instruction issues per clock when its operands
+are ready.}
+\label{fig:pipeline}
+\end{figure}
+
+The core issues at most one instruction per clock, in order. ID decides whether the instruction can issue
+by consulting the scoreboard; if not, it waits and a bubble (all write-enables low) moves down the pipeline
+so earlier instructions are not delayed. RR reads the scalar registers, computes memory addresses, checks
+for exceptions and resolves branches, then hands the instruction to the vector datapath, the load/store
+unit, the scalar pipeline or the DMA engine. Every unit is pipelined so that the control fields of an
+instruction travel alongside its data and reach each stage in the same clock.
+
+\Cref{tab:timing} lists when results become available, counted from the clock $t$ in which an instruction
+is in ID. Register files bypass a value being written in the same clock, which saves one cycle on every
+dependency.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Result & Written at & Earliest dependent instruction in ID \\
+\midrule
+vector register (\code{VADD}, \code{VMUL}, \code{VLD}, \code{VSLIDE}, \ldots) & $t+6$ & $t+4$ \\
+scalar register (ALU, \code{SMUL}, \code{SLD}) & $t+6$ & $t+4$ \\
+scalar register from \code{VDOT} / \code{VRSUM} & $t+9$ & $t+7$ \\
+lane accumulator (MAC chain) & $t+4$ & $t+1$ (internal feedback, no wait) \\
+post-incremented base register & $t+2$ & $t+1$ \\
+\bottomrule
+\end{tabular}
+\caption{Result latencies (no forwarding in version 1).}
+\label{tab:timing}
+\end{table}
+
+\subsection{Processing element}
+\label{sec:pe}
+
+Each lane is one processing element (\code{simd\_pe}), built around the structure of a DSP48E1 slice
+(\cref{fig:pe}). It has no state machine: it does exactly what the control bundle says on each clock.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[r/.style={draw, fill=white, minimum width=6mm, minimum height=6mm, font=\scriptsize, align=center},
+                    m/.style={draw, fill=blk, trapezium, trapezium angle=70, shape border rotate=270, minimum height=11mm, font=\scriptsize, inner sep=1pt}]
+  \node[m] (bmux) {B};
+  \node[font=\scriptsize, left=4mm of bmux, align=right] (bin) {$vb_i$\\$vb[c]$\\scalar};
+  \node[font=\scriptsize, above=7mm of bin, align=right] (ain) {$va_i$};
+  \node[r, right=5mm of bmux, yshift=8mm] (a1) {A1};
+  \node[r, right=5mm of bmux, yshift=-3mm] (b1) {B1};
+  \node[draw, circle, fill=blk, right=7mm of $(a1)!0.5!(b1)$, font=\scriptsize, inner sep=1pt] (mul) {$\times$};
+  \node[r, right=5mm of mul] (mreg) {M};
+  \node[r, above=3mm of mreg] (a2) {A2};
+  \node[r, below=3mm of mreg] (b2) {B2};
+  \node[m, right=8mm of a2, yshift=-2mm] (zmux) {Z};
+  \node[m, right=8mm of b2, yshift=2mm] (xmux) {X};
+  \node[draw, fill=blk, right=6mm of $(zmux)!0.5!(xmux)$, minimum width=9mm, minimum height=14mm, font=\scriptsize, align=center] (alu) {ALU\\48b\\$\pm$};
+  \node[r, right=5mm of alu, minimum height=10mm] (p) {P\\[-1pt]acc};
+  \node[draw, fill=blk, right=5mm of p, font=\scriptsize, align=center, minimum height=10mm] (rs) {round\\$\gg sh$};
+  \node[draw, fill=blk, right=4mm of rs, font=\scriptsize, align=center, minimum height=10mm] (sat) {sat\\16};
+  \node[m, right=5mm of sat] (rmux) {R};
+  \node[r, right=4mm of rmux] (wb) {WB};
+  \node[font=\scriptsize, right=3mm of wb] (out) {$vd_i$};
+
+  \draw[arr] (ain.east) -- (a1.west -| ain.east) -- (a1.west);
+  \draw[arr] (bin) -- (bmux);
+  \draw[arr] (bmux.east) |- (b1.west);
+  \draw[arr] (a1) -| (mul); \draw[arr] (b1) -| (mul);
+  \draw[arr] (mul) -- (mreg);
+  \draw[arr] (a1.east) -- ++(2mm,0) |- (a2.west);
+  \draw[arr] (b1.east) -- ++(2mm,0) |- (b2.west);
+  \draw[arr] (a2) -- (zmux); \draw[arr] (mreg.east) -- ++(3mm,0) |- (xmux.west); \draw[arr] (b2) -- (xmux);
+  \draw[arr] (zmux) -- (alu); \draw[arr] (xmux) -- (alu);
+  \draw[arr] (alu) -- (p);
+  \draw[arr] (p.north) -- ++(0,6mm) -| node[lab, pos=0.25, above]{accumulate feedback} (zmux.north);
+  \draw[arr] (p) -- (rs); \draw[arr] (rs) -- (sat); \draw[arr] (sat) -- (rmux); \draw[arr] (rmux) -- (wb); \draw[arr] (wb) -- (out);
+  \node[font=\scriptsize, below=6mm of rmux] (shuf) {$shuf_i$};
+  \draw[arr] (shuf) -- (rmux);
+  \draw[arr] (p.south) -- ++(0,-6mm) node[below, font=\scriptsize] {$P_i$ to tree};
+  \node[draw, dashed, rounded corners, fit=(a1)(b1)(mul)(mreg)(a2)(b2)(zmux)(xmux)(alu)(p), inner sep=2.5mm,
+        label={[font=\scriptsize]below:the role of one DSP48E1}] {};
+  \node[font=\scriptsize, above=10mm of mul] {EX1};
+  \node[font=\scriptsize, above=10mm of alu] {EX2};
+  \node[font=\scriptsize, above=10mm of sat] {WB};
+\end{tikzpicture}
+\caption{One processing element. A1/B1 hold the operands, M the 32-bit product; A2/B2 keep $a$ and $b$ in
+step with the product so additions and multiplications share one pipeline. All operands are sign-extended
+to 48 bits before the Z/X multiplexers.}
+\label{fig:pe}
+\end{figure}
+
+\begin{table}[H]
+\centering\footnotesize
+\begin{tabular}{@{}lllllll@{}}
+\toprule
+Instruction & B mux & Z & X & ALU & writes P & writes $vd$ \\
+\midrule
+\code{VADD} / \code{VSUB} & $vb_i$ & $a$ & $b$ & $+$ / $-$ & yes & yes ($sh=0$) \\
+\code{VSADD} & scalar & $a$ & $b$ & $+$ & yes & yes \\
+\code{VMUL} / \code{VSMUL} & $vb_i$ / scalar & 0 & $a\cdot b$ & $+$ & yes & yes ($sh$) \\
+\code{VMAC} / \code{VMSU} & $vb_i$ & P (0 if \code{.Z}) & $a\cdot b$ & $+$ / $-$ & yes & no \\
+\code{VSMAC} / \code{VEMAC} & scalar / $vb[c]$ & P (0 if \code{.Z}) & $a\cdot b$ & $+$ & yes & no \\
+\code{VACLR} & -- & 0 & 0 & $+$ & yes & no \\
+\code{VRDACC} & -- & -- & -- & -- & no & yes ($sh$) \\
+\code{VDOT} & $vb_i$ & 0 & $a\cdot b$ & $+$ & yes (to tree) & no \\
+\code{VRSUM} & -- & -- & -- & -- & no (to tree) & no \\
+\code{VSLIDE} / \code{VPERM} / \code{VBCAST} & -- & -- & -- & -- & no & yes (R mux = shuffle) \\
+\bottomrule
+\end{tabular}
+\caption{PE control per instruction. The table exists once in the RTL, as the function \code{vop\_ctrl()}
+in \code{simd\_pkg.sv}, which the decoder calls.}
+\label{tab:pectrl}
+\end{table}
+
+Because the P register serves both as the accumulator and as the result register of element-wise
+arithmetic, \code{VADD}, \code{VMUL} and \code{VDOT} overwrite a running sum. The accumulator therefore
+has three states (clear, valid sum, overwritten); a program must read a sum with \code{VRDACC} before
+using those instructions, and a MAC with \code{.Z} starts a fresh sum. All example programs obey this rule.
+
+\subsection{Vector datapath}
+\code{simd\_vdp} combines:
+\begin{itemize}
+  \item the \textbf{vector register file}: 16 registers of $N\times16$ bits in distributed RAM, two
+        combinational read ports and one write port with write-through bypass;
+  \item $N$ \textbf{PEs} driven by the same control bundle;
+  \item the \textbf{lane shuffle network}, the only path between lanes: \code{VSLIDE}
+        ($vd = [s, va_0, \dots, va_{N-2}]$), \code{VPERM} ($vd_i = va[vb_i \bmod N]$) and \code{VBCAST}
+        ($vd_i = s$), plus the lane selector that broadcasts $vb[c]$ for \code{VEMAC};
+  \item the \textbf{reduction tree}: $\log_2 N$ levels of registered adders (8$\to$4$\to$2$\to$1 for
+        $N=8$), each one adder deep so the tree never limits the clock, followed by rounding and 32-bit
+        saturation. A new reduction can start every clock;
+  \item a \textbf{side-band pipeline} that carries the destination register, the load flag and the
+        reduction flag alongside the PEs, so that a load result or a PE result is written to the right
+        register in the write-back stage.
+\end{itemize}
+
+\subsection{Load/store unit and Local Data Memory}
+The 16{,}384-element Local Data Memory is split into $N$ true dual-port block RAM banks. Port A serves the
+processor; port B serves the DMA engine one whole row at a time, so DMA and computation can overlap on
+different buffers (double buffering is done by the program). The load/store pipeline registers the
+request at $t{+}2$, accesses the banks at $t{+}3$ and registers the loaded row or the selected,
+sign-extended element at $t{+}4$, exactly when the datapath and scalar unit expect it. Since a store writes
+before any later load reads, loads always observe earlier stores in program order. Address alignment and
+range are checked in RR before the request is made.
+
+\subsection{Scalar unit}
+The scalar register file (s0--s15, 32 bits, s0 hard-wired to zero) has three write ports: post-increment
+of a base register at the end of RR, the scalar pipeline write-back, and \code{VDOT}/\code{VRSUM} results
+from the tree. Later instructions in program order take priority. The scalar pipeline mirrors the vector
+one (four stages to write-back) so all results arrive at a fixed time: simple ALU results are computed in
+RR, \code{SMUL} multiplies in EX1 (one DSP48E1) and rounds in EX2, and \code{SLD} data joins in WB.
+
+\subsection{Control unit}
+\label{sec:cu}
+
+\paragraph{Decode.} A single function decodes an instruction word into the registers it reads and writes,
+its class (vector, memory, branch, loop, DMA) and its datapath operation. It is used twice: in ID, for the
+issue decision, and in RR, for execution.
+
+\paragraph{Scoreboard.} Each of the 32 registers has a 3-bit down-counter. Issuing an instruction sets the
+counter of its destination to the number of clocks before a reader may issue (3, or 6 for results from the
+reduction tree); counters decrement each clock. An instruction in ID waits while any register it reads
+\emph{or writes} is non-zero; checking the destination keeps writes in order between the fast and slow
+result paths.
+
+\paragraph{Hardware loops.} \code{LOOP sa, len} pushes (start, end, count) onto a two-entry loop stack.
+When the instruction in ID is the last of a loop body and the count is above one, the next PC is the loop
+start and the count decrements, with no bubble. Two loops may end on the same instruction. Because a
+\code{LOOP} is still in RR when its first body instruction is in ID, ID looks at the stack \emph{including}
+an entry that RR is about to push (a bypass); this matters for one-instruction loop bodies.
+
+\paragraph{Branches and exceptions.} Branches are resolved in RR. A taken branch, or a \code{LOOP} with a
+zero count, redirects the fetch and squashes the one instruction behind it. Exceptions (illegal opcode,
+misaligned or out-of-range address, out-of-range PC, loop nesting deeper than two, DMA bus error) are
+detected in RR; the faulting instruction is blocked before it writes anything, \code{ERR\_CODE} and
+\code{ERR\_PC} are recorded and the core enters ERROR.
+
+\paragraph{State machine.} \Cref{fig:fsm} shows the control states. STALL and DMA\_WAIT of the original
+design are RUN cycles in which the instruction in ID waits.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[st/.style={draw, fill=blk, circle, minimum size=13mm, font=\scriptsize, align=center},
+                    >={Stealth[length=2mm]}]
+  \node[st] (idle) {IDLE};
+  \node[st, right=14mm of idle] (init) {INIT};
+  \node[st, right=14mm of init] (run) {RUN};
+  \node[st, right=14mm of run] (drain) {DRAIN};
+  \node[st, right=14mm of drain] (done) {DONE};
+  \node[st] (err) at ($(run)!0.5!(drain)+(0,-24mm)$) {ERROR};
+  \draw[->, thick] (idle) -- node[lab, above]{START} (init);
+  \draw[->, thick] (init) -- node[lab, above]{1 clk} (run);
+  \draw[->, thick] (run) -- node[lab, above]{HALT} (drain);
+  \draw[->, thick] (drain) -- node[lab, above]{9 clk} (done);
+  \draw[->, thick] (run.south east) -- node[lab, right, pos=0.45]{exception / DMA error} (err.north west);
+  \draw[->, thick] (done.north) -- ++(0,17mm) -| node[lab, pos=0.25, above]{DONE + IRQ} (idle.north);
+  \draw[->, thick] (err.west) -| node[lab, pos=0.25, below]{ERROR + IRQ} (idle.south);
+  \draw[->, thick] (run) edge[loop above, looseness=6] node[font=\scriptsize, above]{wait / issue} (run);
+\end{tikzpicture}
+\caption{Control unit states. INIT copies ARG1--15 into s1--s15; DRAIN waits until every result in flight
+has been written.}
+\label{fig:fsm}
+\end{figure}
+
+\subsection{Register block and interrupt}
+\code{simd\_csr} is an AXI4-Lite slave with a 13-bit address (8\,KB window). It holds CTRL (START,
+SOFT\_RESET, IRQ\_EN), STATUS (BUSY, and sticky DONE, ERROR and SAT bits cleared by writing 1), ERR\_CODE,
+ERR\_PC, PC\_START, the CYCLES and INSTRS counters, HW\_PARAMS (which reports $N$, the element width and
+the memory sizes), ARG1--15 and RESULT0--7, and forwards writes in the upper 4\,KB to the Instruction
+Memory. A write is accepted when address and data are both present, and read data is returned one clock
+after the address; both are allowed by the AXI rules. The interrupt is
+$\mathit{irq} = \mathit{IRQ\_EN} \wedge (\mathit{DONE} \vee \mathit{ERROR})$, level-sensitive. The full
+register map is in \cref{app:regs}.
+
+\subsection{DMA engine}
+\code{simd\_dma} turns each \code{DMARD}/\code{DMAWR} into AXI4 transfers on a 64-bit master port:
+\begin{itemize}
+  \item commands (direction, DDR address, first DMEM row, row count) wait in a 4-entry queue and run one at
+        a time, in order; a completion pulse per command lets \code{DMAWAIT} track outstanding reads and
+        writes;
+  \item transfers are INCR bursts of up to 16 beats, split so that no burst crosses a 4\,KB boundary, as
+        AXI requires~\cite{axi};
+  \item two 64-bit beats form one 128-bit DMEM row, written or read through port B; the first beat holds
+        the lower lanes (little-endian, matching the ARM);
+  \item any SLVERR or DECERR response raises a DMA error, which stops the program with ERR\_CODE~5.
+\end{itemize}
+The original plan used Alex Forencich's \code{axi\_dma\_rd}/\code{axi\_dma\_wr}~\cite{forencich} with an
+AXI-Stream width adapter. A purpose-built engine was chosen instead because the ISA only ever moves whole,
+16-byte-aligned rows: it needs no width adapter or descriptor packing, maps one-to-one onto the DMA
+instructions, and could be verified completely in the time available. Xilinx's AXI DMA IP was rejected
+because it is designed to be programmed by the ARM, which would reintroduce the separate ``DMA controller''
+the design deliberately removed. One burst in flight at a time is ample for this workload; more outstanding
+bursts are a straightforward extension.
+
+\subsection{Parameters}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llp{8cm}@{}}
+\toprule
+Parameter & Default & Effect \\
+\midrule
+\code{N} & 8 & lanes: PEs, DMEM banks, vector width, tree depth $\log_2 N$ (power of two; DMA needs $N \ge 4$) \\
+\code{W} & 16 & element width (Q1.15) \\
+\code{DMEM\_AW} & 14 & $2^{14}$ elements of Local Data Memory \\
+\code{IMEM\_AW} & 10 & $2^{10}$ instructions \\
+\code{ACCW} & 48 & accumulator width \\
+\bottomrule
+\end{tabular}
+\caption{Design parameters. HW\_PARAMS reports N, W and the memory sizes to software.}
+\end{table}

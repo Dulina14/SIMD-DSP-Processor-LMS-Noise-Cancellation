@@ -1,0 +1,67 @@
+\section{SoC integration and software}
+\label{sec:soc}
+
+\subsection{Block design}
+
+The SoC is generated entirely by a script, \code{hw/create\_soc.tcl}, so it can be rebuilt on any machine
+from the repository; the block design is also saved as \code{hw/simd\_soc\_bd.tcl}. It contains:
+\begin{itemize}
+  \item the Zynq processing system with the Zybo Z7-10 board preset (DDR, UART, clocks), FCLK\_CLK0 at
+        50\,MHz, M\_AXI\_GP0, S\_AXI\_HP0 at 64 bits and the IRQ\_F2P fabric interrupt;
+  \item \code{simd\_top} as an RTL module reference;
+  \item an AXI SmartConnect from GP0 to the processor's AXI-Lite slave, and a second one from the
+        processor's AXI4 master to HP0;
+  \item a processor-system reset block driving \code{rstn}.
+\end{itemize}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Master & Slave & Address range \\
+\midrule
+ARM (GP0) & \code{simd\_top} registers + Instruction Memory & \code{0x43C0\_0000}--\code{0x43C0\_1FFF} (8\,KB) \\
+\code{simd\_top} DMA (HP0) & DDR & \code{0x0000\_0000}--\code{0x3FFF\_FFFF} \\
+\bottomrule
+\end{tabular}
+\caption{Address map.}
+\end{table}
+
+\todo{insert a screenshot of the block design (Vivado: File > Export > Export Block Design / screenshot).}
+
+\subsection{Driver}
+
+\code{sw/driver/simd.c} is a small bare-metal driver that uses only basic standalone BSP services
+(register access, cache maintenance, the global timer and the interrupt controller):
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Function & Purpose \\
+\midrule
+\code{simd\_init()} & soft reset; check HW\_PARAMS = \code{0x0A0E1008} ($N = 8$, 16-bit, $2^{14}$ DMEM, $2^{10}$ IMEM) \\
+\code{simd\_load\_program()} & copy machine code (a header produced by the assembler) into Instruction Memory \\
+\code{simd\_set\_arg()}, \code{simd\_result()} & ARG1--15 in, RESULT0--7 out \\
+\code{simd\_run()}, \code{simd\_wait()} & start; wait for DONE/ERROR by polling or by interrupt, with timeout; clear STATUS \\
+\code{simd\_irq\_init()} & connect GIC interrupt 61 (IRQ\_F2P[0]), level-high \\
+\code{simd\_flush()}, \code{simd\_invalidate()} & cache maintenance around each run \\
+\code{simd\_cycles()}, \code{simd\_now()} & processor cycle counter; ARM global timer \\
+\bottomrule
+\end{tabularx}
+\caption{Driver API.}
+\end{table}
+
+\paragraph{Cache coherence.} The HP ports bypass the ARM's caches, so the ARM and the processor can see
+different data. Before START every buffer the processor will read is flushed to DDR, and after DONE every
+buffer it wrote is invalidated before the ARM reads it. The board application demonstrates the failure:
+the same vector addition read back without the invalidate returns stale zeros.
+
+\subsection{Application and demonstration}
+
+\code{sw/apps/simd\_demo.c} runs ten tests and prints PASS/FAIL for each, measures the LMS program on the
+processor (cycle counter and ARM timer) and the same bit-exact algorithm in C on the ARM, measures DMA
+bandwidth, and finally streams the noisy, cleaned and clean signals over the UART.
+\code{sw/host/plot\_uart.py} captures that stream, plots it and writes WAV files so the noise reduction can
+be heard. The LMS test signal is a 440\,Hz tone at 8\,kHz plus white noise reaching the primary microphone
+through the path $h = [0.6, -0.3, 0.15, 0.05]$; $2\mu = 0.05$.

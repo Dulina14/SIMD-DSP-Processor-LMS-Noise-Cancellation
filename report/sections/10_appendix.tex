@@ -1,0 +1,70 @@
+\section{Register map}
+\label{app:regs}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Offset & Name & Meaning \\
+\midrule
+\code{0x000} & CTRL & [0] START (write 1, self-clearing) \quad [1] SOFT\_RESET \quad [2] IRQ\_EN \\
+\code{0x004} & STATUS & [0] BUSY (read-only) \quad [1] DONE \quad [2] ERROR \quad [3] SAT (write 1 to clear) \\
+\code{0x008} & ERR\_CODE & 1 ILLEGAL\_OP, 2 MISALIGNED, 3 DMEM\_RANGE, 4 IMEM\_RANGE, 5 DMA\_ERROR, 6 LOOP\_DEPTH \\
+\code{0x00C} & ERR\_PC & address of the faulting instruction \\
+\code{0x010} & PC\_START & first instruction to execute \\
+\code{0x014} & CYCLES & clock cycles while BUSY (cleared at START) \\
+\code{0x018} & INSTRS & instructions executed \\
+\code{0x01C} & HW\_PARAMS & [7:0] N, [15:8] W, [23:16] $\log_2$ DMEM depth, [31:24] $\log_2$ IMEM depth \\
+\code{0x044}--\code{0x07C} & ARG1--ARG15 & ARG$k$ at $\code{0x040}+4k$; copied into s$k$ at START \\
+\code{0x080}--\code{0x09C} & RESULT0--7 & RESULT$k$ at $\code{0x080}+4k$; written by \code{SOUT} \\
+\code{0x1000}--\code{0x1FFF} & IMEM & instruction $k$ at $\code{0x1000}+4k$ (write-only) \\
+\bottomrule
+\end{tabularx}
+\caption{AXI-Lite register map (base \code{0x43C0\_0000}).}
+\end{table}
+
+\section{Opcodes}
+
+\begin{table}[H]
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llllllll@{}}
+\toprule
+\code{00} NOP & \code{01} HALT & \code{02} SOUT & \code{04} SLI & \code{05} SLUI & \code{06} SADD & \code{07} SSUB & \code{08} SMUL \\
+\code{09} SADDI & \code{0A} SSRA & \code{0B} SSLL & \code{0C} SLD & \code{0D} SST & \code{10} BEQ & \code{11} BNE & \code{12} BLT \\
+\code{13} JMP & \code{14} LOOP & \code{18} VLD & \code{19} VST & \code{1A} VLDS & \code{1B} VSTS & \code{20} VADD & \code{21} VSUB \\
+\code{22} VMUL & \code{23} VSADD & \code{24} VSMUL & \code{25} VBCAST & \code{26} VSLIDE & \code{27} VPERM & \code{28} VACLR & \code{29} VMAC \\
+\code{2A} VMSU & \code{2B} VSMAC & \code{2C} VEMAC & \code{2D} VRDACC & \code{30} VDOT & \code{31} VRSUM & \code{38} DMARD & \code{39} DMAWR \\
+\code{3A} DMAWAIT & & & & & & & \\
+\bottomrule
+\end{tabular}
+\caption{Opcodes (hexadecimal, bits [31:26]).}
+\end{table}
+
+\section{Repository and reproduction}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Path & Contents \\
+\midrule
+\code{docs/} & ISA specification, architecture notes, design decisions \\
+\code{rtl/src/} & RTL (\cref{sec:rtl}) \\
+\code{rtl/tb/}, \code{rtl/tests/} & testbenches, AXI memory model, generated test programs and data \\
+\code{tools/} & assembler, reference models, test generator \\
+\code{hw/} & \code{create\_soc.tcl} (whole SoC to bitstream and \code{.xsa}), \code{build\_ooc.tcl} (timing/lane sweep), block design script \\
+\code{sw/} & assembly programs and their machine code, C driver, board application, UART plot script \\
+\code{results/} & Vivado reports, LMS plots and audio \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{enumerate}
+  \item Simulation (Icarus Verilog 12 or Vivado xsim): commands in \code{rtl/README.md}; regenerate test
+        data with \code{python tools/gen\_core\_tests.py}.
+  \item Hardware: in the Vivado Tcl console, \code{source hw/create\_soc.tcl} builds the SoC and writes
+        \code{hw/simd\_soc.xsa}.
+  \item Software: follow \code{sw/README.md} (Vitis platform from the \code{.xsa}, application from
+        \code{sw/apps}, \code{sw/driver}, \code{sw/asm/build}), then run
+        \code{python sw/host/plot\_uart.py COM}$x$.
+\end{enumerate}

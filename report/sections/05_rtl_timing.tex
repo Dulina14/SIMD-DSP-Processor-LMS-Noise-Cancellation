@@ -1,0 +1,135 @@
+\section{RTL implementation and timing}
+\label{sec:rtl}
+
+\subsection{Code organisation}
+
+The design is written in synthesizable SystemVerilog, with a Verilog-2001 top file because Vivado's block
+design accepts only Verilog or VHDL as a module-reference top. Conventions used throughout:
+\begin{itemize}
+  \item one clock, synchronous active-low reset; datapath registers have no reset so that Vivado can pack
+        them into DSP48E1 and block-RAM registers;
+  \item behavioural arithmetic (\code{*}, \code{+}, multiplexers) rather than hand-instantiated primitives,
+        so that the code stays readable and the tools infer DSP slices and block RAMs;
+  \item every pipeline carries its control fields alongside its data; shared encodings and the PE control
+        table live once, in \code{simd\_pkg.sv};
+  \item all widths and sizes derive from the parameters in \cref{sec:uarch}.
+\end{itemize}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Module & Lines & Contents \\
+\midrule
+\code{simd\_pkg} & 103 & widths, control encodings, \code{pe\_ctrl\_t}, \code{vop\_ctrl()} \\
+\code{simd\_pe} & 199 & one lane (\cref{fig:pe}) \\
+\code{simd\_vrf} & 44 & vector register file with bypass \\
+\code{simd\_redtree} & 98 & pipelined reduction tree \\
+\code{simd\_vdp} & 186 & vector datapath \\
+\code{simd\_imem} & 40 & Instruction Memory \\
+\code{simd\_lsu} & 166 & load/store unit and banked Local Data Memory \\
+\code{simd\_core} & 673 & control unit, scalar unit, connections \\
+\code{simd\_csr} & 278 & AXI4-Lite register block and interrupt \\
+\code{simd\_dma} & 286 & AXI4 DMA engine \\
+\code{simd\_top} & 179 & top level for the block design \\
+\midrule
+total & 2{,}252 & \\
+\bottomrule
+\end{tabular}
+\caption{RTL modules (\code{rtl/src/}). A stub top level with the same ports and a fake core
+(\code{simd\_top\_stub.v}) allowed the SoC and software to be developed before the core was finished.}
+\end{table}
+
+\subsection{Resource use}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & LUT & FF & BRAM36 & DSP48E1 \\
+\midrule
+vector datapath alone (synthesis) & 4{,}204 & 1{,}796 & 0 & 8 \\
+\code{simd\_top}, out of context (routed) & 8{,}077 & 4{,}612 & 9 & 9 \\
+complete SoC incl.\ interconnect (routed) & 9{,}861 & 6{,}284 & 9 & 9 \\
+\quad share of the Zynq-7010 & 56\,\% & 18\,\% & 15\,\% & 11\,\% \\
+\bottomrule
+\end{tabular}
+\caption{Resources at $N = 8$. Block RAMs: one for the Instruction Memory and one per DMEM bank. DSPs:
+one per PE and one for the scalar multiplier.}
+\label{tab:res}
+\end{table}
+
+The synthesis DSP report shows that each PE's DSP48E1 absorbs the operand registers (A1/B1), the
+multiplier and the product register, while the 48-bit add/accumulate stage is built from fabric LUTs and
+carry chains. The reason is the per-instruction choice of ALU inputs (Z $\in \{0, a, P\}$,
+X $\in \{0, a\cdot b, b\}$), which the inference does not map onto the DSP's dynamic OPMODE. It costs
+roughly 100 LUTs per lane and is listed as an optimisation in \cref{sec:limits}.
+
+\subsection{Static timing analysis and pipelining}
+
+\code{hw/build\_ooc.tcl} synthesises, places and routes \code{simd\_top} on its own with a 100\,MHz
+constraint and reports the worst paths; the same script with a different \code{N} produces the lane
+sweep.
+
+\paragraph{Version 1.} The first core decoded, read the registers, computed addresses, checked exceptions
+and decided whether to issue all in one ID stage. Timing failed by a wide margin: worst negative slack
+$-5.52$\,ns on 2{,}864 endpoints. Every failing path started at the Instruction Memory block RAM:
+\begin{center}\small
+BRAM clock-to-out (2.45\,ns) $\to$ fan-out to 281 loads $\to$ decode $\to$ scalar register read and bypass
+$\to$ 32-bit address adder and range compare $\to$ exception priority $\to$ issue $\to$ fan-out to hundreds
+of clock enables
+\end{center}
+17 logic levels and 15.2\,ns, 66\,\% of it routing: an estimated maximum of about 65\,MHz.
+
+\paragraph{Version 2.} The fix separates the issue decision from the work that needs register values:
+ID now only decodes, checks the scoreboard and chooses the next PC, and a new RR stage reads the
+registers, computes addresses, checks exceptions and resolves branches (\cref{fig:pipeline}). The block-RAM
+delay and the 32-bit adders are now in different clocks. Exceptions moved to RR are caught before the
+faulting instruction writes anything; branches cost one bubble when taken; hardware loops stay free.
+Throughput is unchanged: the LMS program takes 30{,}304 cycles instead of 30{,}301.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, bar width=16pt, width=0.62\linewidth, height=5.2cm,
+  symbolic x coords={v1, v2, SoC 50 MHz},
+  xtick=data, ymin=0, ymax=21, ylabel={critical path (ns)},
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  every axis plot/.append style={fill=blk, draw=acc},
+  extra y ticks={10,20}, extra y tick style={grid=major, grid style={dashed, red}},
+  extra y tick labels={},
+  enlarge x limits=0.3, ylabel style={font=\small}, tick label style={font=\small}]
+  \addplot coordinates {(v1,15.2) (v2,13.8) (SoC 50 MHz,18.7)};
+\end{axis}
+\end{tikzpicture}
+\caption{Critical-path delay. Dashed lines: the 10\,ns (100\,MHz) and 20\,ns (50\,MHz) clock periods.
+v1 and v2 are out-of-context builds of \code{simd\_top}; the SoC is the full block design at 50\,MHz, where
+the tools stop optimising once the 20\,ns target is met.}
+\label{fig:timing}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lrrr>{\raggedright\arraybackslash}X@{}}
+\toprule
+Build & Target & WNS & Est.\ $f_{\max}$ & Critical path \\
+\midrule
+v1, \code{simd\_top} OOC & 100\,MHz & $-5.52$\,ns & 65\,MHz & IMEM $\to$ decode $\to$ reg read $\to$ address checks $\to$ issue \\
+v2, \code{simd\_top} OOC & 100\,MHz & $-3.84$\,ns & 72\,MHz & RR reg read $\to$ LOOP-count bypass $\to$ next PC $\to$ IMEM address \\
+v2, full SoC & 50\,MHz & $+1.30$\,ns & -- & same path; \textbf{timing met} \\
+\bottomrule
+\end{tabularx}
+\caption{Timing results (Vivado 2026.1, xc7z010clg400-1, routed).}
+\end{table}
+
+\paragraph{Remaining critical path.} In version 2 the worst path runs from the RR register through the
+scalar register read, the loop-count comparison for a \code{LOOP} that RR is about to push, the next-PC
+multiplexer and into the Instruction Memory address. This bypass exists only for one-instruction loop
+bodies. Replacing it with a one-cycle stall when such a loop is entered (the body would then see the
+pushed stack entry normally) removes the path at the cost of one cycle per loop \emph{entry}, not per
+iteration; this is the next planned optimisation. \todo{if done: add the v3 row (WNS, $f_{\max}$).}
+
+\paragraph{Clock choice.} The board runs at 50\,MHz (FCLK\_CLK0), which leaves 1.3\,ns of slack in the
+routed SoC. At this clock the processor executes up to 50 million instructions per second, or 400 million
+16-bit operations per second across the eight lanes.

@@ -1,0 +1,111 @@
+\section{Verification}
+\label{sec:verif}
+
+\subsection{Strategy}
+
+Verification went bottom-up, block by block, before integration, with the same pattern at every level:
+a \textbf{reference model} computes the expected result of each operation, the testbench drives the RTL
+and \textbf{checks every output automatically}, and a mix of \textbf{directed tests} (hand-calculated
+values such as the 0.375 dot-product example or $0.8+0.6$ saturating to 32767) and
+\textbf{constrained-random tests} (thousands of random instructions with random bubbles and pipeline
+freezes) exercises the design. Each testbench prints PASS or FAIL.
+
+The supporting tools are:
+\begin{itemize}
+  \item \code{tools/asm.py}: a two-pass assembler (labels, pseudo-instructions, range checks) that writes
+        \code{.hex} for testbenches, a C header for the driver and a listing. It reproduces the encoding
+        examples of the ISA specification exactly.
+  \item \code{tools/simd\_ref.py}: bit-exact Python models of the kernels (vector add, dot product, matrix
+        multiply with bias, LMS), following the ISA's rounding and saturation rules.
+  \item \code{tools/gen\_core\_tests.py}: builds a test directory per program (machine code, arguments,
+        DDR input image, expected DDR output, expected RESULT registers, expected exception).
+  \item \code{rtl/tb/axi\_mem\_model.sv}: a DDR model behind an AXI4 slave with random delays on every
+        channel that \emph{checks the AXI rules}: 8-byte beats, INCR bursts, aligned addresses, no burst
+        across a 4\,KB boundary, WLAST on exactly the last beat, VALID held and payload stable until READY.
+        It can also answer SLVERR in an address range.
+\end{itemize}
+
+\subsection{Testbenches}
+
+\begin{table}[H]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Testbench & Design under test & What is checked \\
+\midrule
+\code{tb\_simd\_pe} & PE & 15{,}036 random instructions with bubbles and freezes, plus directed Q1.15 cases;
+  P register and outputs checked against a model and hand values (30{,}075 checks) \\
+\code{tb\_simd\_vdp} & vector datapath & 18{,}052 random vector instructions (all 16 vector operations, loads,
+  stores) obeying the hazard rule; every register write, reduction result and SAT pulse; also passes at
+  $N = 2, 4, 16$ \\
+\code{tb\_simd\_lsu} & load/store unit + DMEM & 27{,}045 loads and 27{,}195 stores with freezes; DMA port
+  reads and writes; DMA and core sharing data; both ports at once \\
+\code{tb\_simd\_top\_stub} & register block & 771 checks over AXI-Lite with random handshake timing: reset
+  values, read/write and read-only registers, IMEM window, run and interrupt, W1C, error path, SAT, polling,
+  soft reset \\
+\code{tb\_simd\_core} & core & 13 assembly programs with a behavioural DMA; DDR output, RESULT0--7,
+  ERR\_CODE/ERR\_PC, SAT, and that the pipeline is empty when DONE rises \\
+\code{tb\_simd\_top} & full system & the same programs driven over AXI-Lite like the C driver, data
+  through the real DMA into the AXI memory model; DMA error injection \\
+\bottomrule
+\end{tabularx}
+\caption{Self-checking testbenches. All pass.}
+\end{table}
+
+The 13 programs are \code{vector\_add}, \code{vector\_add\_4k} (buffers straddling 4\,KB boundaries),
+\code{dot\_product}, \code{matmul\_8x8}, \code{lms\_anc} (1{,}024 samples, bit-exact against the model),
+\code{dma\_copy} (the whole 32\,KB memory in and out), \code{isa\_test} (every instruction the kernels do not
+use, eight hand-worked results, nested loops ending on the same instruction, a zero-count loop, all branch
+types) and six exception programs (illegal opcode, misaligned load, out-of-range load, too many nested
+loops, misaligned DMA, and an out-of-range store that must leave memory unchanged). In the full-system runs
+the memory model counted 0 AXI rule violations.
+
+\subsection{Mutation testing}
+
+A testbench that passes is only useful if it would fail on a broken design. Each block was therefore
+deliberately broken in plausible ways (a pipeline register skipped, a bypass removed, a shuffle off by one
+lane, rounding removed, a scoreboard count one too short, a burst allowed to cross 4\,KB, WLAST one beat
+late, an error response ignored, and so on), and the tests were rerun.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Block & Mutants & Caught \\
+\midrule
+PE & 6 & 6 \\
+register block & 9 & 8 \\
+vector datapath & 10 & 10 \\
+load/store unit & 7 & 7 \\
+control unit (v1) & 11 & 11 \\
+control unit (v2) & 13 & 12 \\
+DMA engine & 7 & 7 \\
+\bottomrule
+\end{tabular}
+\caption{Mutation testing. Mutants not caught at first led to new tests (a zero-count \code{LOOP}; an
+exception that must leave no trace; a check that the pipeline is empty at DONE). The two remaining are a
+same-clock set/clear race in STATUS, which needs a dedicated directed test, and a DRAIN two clocks shorter,
+which is within the design's margin rather than an error.}
+\end{table}
+
+\subsection{Bugs found}
+
+\begin{itemize}
+  \item \textbf{Simulation semantics.} The scalar register read with bypass was first written as a
+        function called from a continuous assignment. Simulators re-evaluate such an assignment only when
+        the function's \emph{arguments} change, not when other signals read inside it do, so the bypass
+        was missed and every program failed. Synthesis would have been correct. Rewritten as
+        \code{always\_comb} logic.
+  \item \textbf{DMA range check.} The narrower address-range check introduced for timing in version 2
+        rejected a legal 32\,KB transfer (the whole memory). Found by the new \code{dma\_copy} test and fixed.
+  \item \textbf{Testbench races.} Two testbench processes waking on the same clock edge both updated an
+        edge counter; the outcome depended on scheduling order. Fixed by giving the counter one owner using
+        non-blocking assignment, a rule then applied in all testbenches.
+\end{itemize}
+
+\subsection{On-board tests}
+The board application (\cref{sec:soc}) repeats the important checks on the hardware: registers and
+HW\_PARAMS, \code{isa\_test}, an exception, vector add, dot product, matrix multiply, LMS (bit-exact
+against the same algorithm in C on the ARM), DMA bandwidth, the effect of omitting a cache invalidate, and
+interrupt-driven completion. The C LMS was itself checked against the RTL-verified output (1{,}024 of
+1{,}024 samples identical). \todo{board result: X of 10 tests passed.}

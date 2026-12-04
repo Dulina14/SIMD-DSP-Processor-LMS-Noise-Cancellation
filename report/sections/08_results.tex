@@ -1,0 +1,116 @@
+\section{Results}
+\label{sec:results}
+
+\subsection{Cycle counts}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Program & Cycles & Instructions & Notes \\
+\midrule
+\code{lms\_anc}, 1{,}024 samples & 31{,}963 & 9{,}229 & full system with DMA; 30{,}304 with ideal DMA \\
+\code{vector\_add}, 1{,}024 elements & 3{,}547 & 524 & full system \\
+\code{dot\_product}, 256 elements & 331 & 107 & result in RESULT0 \\
+\code{matmul\_8x8} with bias & 299 & 126 & 512 multiply-adds \\
+\code{dma\_copy}, 32\,KB in + 32\,KB out & 24{,}822 & 5 & 2.6 bytes/clock with random DDR latency \\
+\bottomrule
+\end{tabular}
+\caption{Simulated cycle counts (RTL, $N = 8$). The board figures at 50\,MHz are in \cref{tab:board}.}
+\label{tab:cycles}
+\end{table}
+
+\subsection{Where the LMS cycles go}
+
+Each sample issues 9 instructions but takes 29 clocks. Measuring how long each instruction waits in ID
+(\cref{fig:stalls}) shows that all 20 extra clocks are data dependencies: almost every instruction needs
+the result of the one before it, and without forwarding each such result costs 3 clocks of waiting (5 for
+the \code{VDOT} result, which goes through the reduction tree).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar stacked, bar width=14pt, width=\linewidth, height=5.6cm,
+  symbolic x coords={SLD u, VSLIDE, VDOT, SLD d, SSUB, SST, SMUL, VSMUL, VADD},
+  xtick=data, x tick label style={font=\scriptsize, rotate=30, anchor=north east},
+  ymin=0, ymax=6.5, ylabel={clocks per sample}, ylabel style={font=\small},
+  legend style={font=\scriptsize, at={(0.02,0.97)}, anchor=north west},
+  reverse legend]
+  \addplot[fill=acc, draw=acc] coordinates {(SLD u,1) (VSLIDE,1) (VDOT,1) (SLD d,1) (SSUB,1) (SST,1) (SMUL,1) (VSMUL,1) (VADD,1)};
+  \addplot[fill=orange!60, draw=orange] coordinates {(SLD u,0) (VSLIDE,3) (VDOT,3) (SLD d,0) (SSUB,5) (SST,3) (SMUL,0) (VSMUL,3) (VADD,3)};
+  \legend{issue, waiting for an operand}
+\end{axis}
+\end{tikzpicture}
+\caption{Clocks spent on each instruction of the LMS loop (measured in simulation, identical for all
+1{,}024 samples): 9 issuing, 20 waiting. The dependency chain is
+\code{SLD}$\to$\code{VSLIDE}$\to$\code{VDOT}$\to$\code{SSUB}$\to$\code{SST}/\code{SMUL}$\to$\code{VSMUL}$\to$\code{VADD}.}
+\label{fig:stalls}
+\end{figure}
+
+The vector work itself is efficient: the 8 multiplies and the 7-addition tree of $y(n)$ cost one issue
+slot, and the update of all 8 weights costs two. The serial dependency chain of the algorithm, not the
+arithmetic, sets the speed. Forwarding results from the end of EX2 back to the operand multiplexers would
+remove most of the 3-clock waits; interleaving two independent channels in the same loop would hide them
+without hardware changes.
+
+\subsection{Noise cancellation}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/lms_demo_model.png}
+\caption{LMS noise cancellation: noisy input and clean tone (top), cleaned output (middle), residual noise
+power in 256-sample windows (bottom). Produced by the bit-exact model of the processor, whose output the
+RTL reproduces sample for sample. The filter converges within about 80\,ms and removes about 17\,dB of
+noise. \todo{replace with \code{results/lms/lms\_demo.png} captured from the board.}}
+\label{fig:lms}
+\end{figure}
+
+The learned weights approach the true noise path ($0.61, -0.26, 0.18, 0.09$ against
+$0.6, -0.3, 0.15, 0.05$); the remaining difference is the steady-state misadjustment expected from
+the step size.
+
+\subsection{Board measurements}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Measurement (50\,MHz, 4{,}096 LMS samples) & Value \\
+\midrule
+board tests passed & \todo{x / 10} \\
+LMS on the SIMD processor: cycles, cycles/sample & \todo{} \\
+LMS on the SIMD processor: time & \todo{\si{\micro\second}} \\
+LMS on the ARM alone (667\,MHz, same algorithm in C) & \todo{\si{\micro\second}} \\
+ARM time / SIMD time & \todo{} \\
+DMA bandwidth (32\,KB in + 32\,KB out) & \todo{MB/s} \\
+noise removed & \todo{dB} \\
+\bottomrule
+\end{tabular}
+\caption{Results measured on the Zybo Z7-10.}
+\label{tab:board}
+\end{table}
+
+\paragraph{Interpreting the comparison with the ARM.} The ARM runs at 667\,MHz, more than thirteen times
+the processor's 50\,MHz. For an 8-tap filter with a serial dependency chain, wall-clock speed-up over the
+ARM is therefore not expected; the meaningful measures are the cycles per sample, the fact that the ARM is
+free while the processor works, and the scaling with filter length and lane count, where the processor
+does $N$ multiply-adds per instruction. \todo{one or two sentences on the measured numbers.}
+
+\subsection{Scaling with the number of lanes}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+$N$ & LUT & FF & BRAM36 & DSP & est.\ $f_{\max}$ \\
+\midrule
+4 & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
+8 & 8{,}077 & 4{,}612 & 9 & 9 & 72\,MHz \\
+16 & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
+\bottomrule
+\end{tabular}
+\caption{\code{simd\_top} built out of context for different lane counts (\code{hw/build\_ooc.tcl}).
+Peak arithmetic rate is $N$ multiply-adds per clock. \todo{run with LANES = 4 and 16.}}
+\label{tab:sweep}
+\end{table}

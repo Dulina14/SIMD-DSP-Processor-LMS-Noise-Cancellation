@@ -1,0 +1,134 @@
+% =============================================================================
+%  EN4021 Advanced Digital Systems - SIMD processor project report
+%  Build:  latexmk -pdf main.tex      (or pdflatex main.tex twice)
+%  Items still to fill in after the board run are marked with \todo{...}
+%  (yellow boxes in the PDF). Search for "\todo" to find them.
+% =============================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx,multirow,array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,backgrounds}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{siunitx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\renewcommand{\arraystretch}{1.15}
+
+% things still to be filled in after the hardware run
+\newcommand{\todo}[1]{\colorbox{yellow!60}{\textsf{\footnotesize TODO: #1}}}
+
+% short names
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\qf}{Q1.15}
+
+\definecolor{blk}{HTML}{E8EEF7}
+\definecolor{ext}{HTML}{F3F3F3}
+\definecolor{acc}{HTML}{1F5FA8}
+
+\lstdefinelanguage{simdasm}{
+  morekeywords={SLI,SLUI,SADD,SSUB,SMUL,SADDI,SSRA,SSLL,SLD,SST,SOUT,BEQ,BNE,BLT,JMP,LOOP,
+    VLD,VST,VLDS,VSTS,VADD,VSUB,VMUL,VSADD,VSMUL,VBCAST,VSLIDE,VPERM,VACLR,VMAC,VMSU,VSMAC,
+    VEMAC,VRDACC,VDOT,VRSUM,DMARD,DMAWR,DMAWAIT,HALT,NOP},
+  sensitive=true, comment=[l]{;}}
+\lstset{basicstyle=\ttfamily\small, columns=fullflexible, keepspaces=true,
+  keywordstyle=\bfseries\color{acc}, commentstyle=\itshape\color{gray},
+  frame=single, framerule=0.3pt, rulecolor=\color{gray!60}, xleftmargin=4pt, xrightmargin=4pt,
+  aboveskip=6pt, belowskip=6pt}
+
+\tikzset{
+  blk/.style={draw, fill=blk, rounded corners=2pt, align=center, font=\small, minimum height=8mm},
+  ext/.style={draw, fill=ext, rounded corners=2pt, align=center, font=\small, minimum height=8mm},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  darr/.style={{Stealth[length=2mm]}-{Stealth[length=2mm]}, thick},
+  lab/.style={font=\scriptsize, midway, fill=white, inner sep=1pt},
+}
+
+\setlength{\emergencystretch}{2em}
+\begin{document}
+
+% ------------------------------------------------------------------ title
+\begin{titlepage}
+  \centering
+  \vspace*{2cm}
+  {\large EN4021 Advanced Digital Systems\par}
+  \vspace{1.5cm}
+  {\LARGE\bfseries A Programmable 8-Lane SIMD Processor\\[4pt] for Adaptive Noise Cancellation\\[4pt] on the Zynq-7010\par}
+  \vspace{1.2cm}
+  {\large Design, RTL implementation, verification and SoC integration\par}
+  \vspace{2.5cm}
+  {\large R.\,P.\,D.\,D.\,H. Ranaweera \quad (220511N)\par}
+  \vspace{0.6cm}
+  Department of Electronic and Telecommunication Engineering\\
+  University of Moratuwa\par
+  \vfill
+  {\large December 2026\par}
+\end{titlepage}
+
+\begin{abstract}
+\noindent
+This report presents a programmable single-instruction, multiple-data (SIMD) processor built in the
+programmable logic of a Xilinx Zynq-7010 and controlled by the on-chip ARM Cortex-A9. The processor has
+its own 41-instruction ISA with scalar, vector and matrix operations on 16-bit Q1.15 fixed-point data,
+eight processing elements (one DSP48E1 each) with 48-bit accumulators, a pipelined reduction tree,
+an 8-bank local data memory, zero-overhead hardware loops, and a DMA engine that the program itself drives
+over an AXI4 port into DDR. The ARM loads programs and arguments over AXI-Lite and is interrupted when a
+program halts or faults. The target application is LMS adaptive noise cancellation, which maps onto
+nine instructions per sample.
+
+The RTL (about 2{,}300 lines of SystemVerilog) is verified bottom-up with self-checking testbenches,
+bit-exact Python reference models, constrained-random instruction streams, mutation testing, and a
+full-system simulation in which 13 assembly programs run through the real DMA engine against a strict
+AXI memory model with no protocol violations. Static timing analysis exposed a 17-level critical path
+through the decode stage; adding a register-read pipeline stage raised the estimated maximum clock from
+about 65\,MHz to 72\,MHz at no throughput cost. The complete SoC meets timing at 50\,MHz on the Zybo Z7-10
+using 56\,\% of the LUTs, 9 block RAMs and 9 DSP slices. In simulation the noise canceller removes about
+17\,dB of noise and processes a sample every 29 clock cycles, of which 20 are data-dependency stalls,
+which identifies operand forwarding as the main future improvement.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\input{sections/01_introduction}
+\input{sections/02_background}
+\input{sections/03_isa}
+\input{sections/04_microarchitecture}
+\input{sections/05_rtl_timing}
+\input{sections/06_verification}
+\input{sections/07_soc_software}
+\input{sections/08_results}
+\input{sections/09_conclusion}
+
+\begin{thebibliography}{9}
+\bibitem{jain} D.~Jain and P.~Beniwal, ``Review paper on noise cancellation using adaptive filters,''
+  \emph{International Journal of Engineering Research \& Technology (IJERT)}, vol.~11, no.~1, pp.~241--244, Jan.~2022.
+\bibitem{widrow} B.~Widrow and M.~E.~Hoff, ``Adaptive switching circuits,'' \emph{IRE WESCON Convention Record}, 1960.
+\bibitem{haykin} S.~Haykin, \emph{Adaptive Filter Theory}, 5th ed. Pearson, 2014.
+\bibitem{hp} J.~L.~Hennessy and D.~A.~Patterson, \emph{Computer Architecture: A Quantitative Approach}, 6th ed. Morgan Kaufmann, 2017.
+\bibitem{ug479} AMD/Xilinx, \emph{7 Series DSP48E1 Slice User Guide} (UG479).
+\bibitem{ug585} AMD/Xilinx, \emph{Zynq-7000 SoC Technical Reference Manual} (UG585).
+\bibitem{axi} Arm Ltd., \emph{AMBA AXI and ACE Protocol Specification} (IHI 0022).
+\bibitem{zybo} Digilent, \emph{Zybo Z7 Reference Manual}.
+\bibitem{forencich} A.~Forencich, \emph{verilog-axi} and \emph{verilog-axis}, \url{https://github.com/alexforencich}.
+\end{thebibliography}
+
+\appendix
+\input{sections/10_appendix}
+
+\end{document}
