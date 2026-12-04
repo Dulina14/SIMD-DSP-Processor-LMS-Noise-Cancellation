@@ -39,8 +39,9 @@ Saturation matters in signal processing: wrapping turns a large positive value i
 The same hardware performs integer arithmetic when $sh = 0$.
 
 \subsection{Platform}
-The Zybo Z7-10 carries a Zynq-7010~\cite{ug585,zybo}: a dual-core ARM Cortex-A9 processing system (PS) at
-667\,MHz with DDR3 memory, and Artix-7-class programmable logic (PL) with 17{,}600 LUTs, 35{,}200
+The Digilent Zybo (the original board, not the later Zybo Z7) carries a Zynq-7010~\cite{ug585,zybo}: a
+dual-core ARM Cortex-A9 processing system (PS), run here at 650\,MHz from the board's 50\,MHz PS clock, with
+512\,MB of DDR3, and Artix-7-class programmable logic (PL) with 17{,}600 LUTs, 35{,}200
 flip-flops, 60 36-Kb block RAMs and 80 DSP48E1 slices~\cite{ug479}. The PS and PL are connected by
 general-purpose AXI ports (M\_AXI\_GP0, used here for control), high-performance AXI ports
 (S\_AXI\_HP0, used here for DMA into DDR) and fabric interrupt lines (IRQ\_F2P).

@@ -58,11 +58,11 @@ without hardware changes.
 
 \begin{figure}[H]
 \centering
-\includegraphics[width=\linewidth]{figures/lms_demo_model.png}
-\caption{LMS noise cancellation: noisy input and clean tone (top), cleaned output (middle), residual noise
-power in 256-sample windows (bottom). Produced by the bit-exact model of the processor, whose output the
-RTL reproduces sample for sample. The filter converges within about 80\,ms and removes about 17\,dB of
-noise. \todo{replace with \code{results/lms/lms\_demo.png} captured from the board.}}
+\includegraphics[width=\linewidth]{figures/lms_demo_board.png}
+\caption{LMS noise cancellation measured on the board: noisy input and clean tone (top), cleaned output
+from the SIMD processor (middle), residual noise power in 256-sample windows (bottom). The data were
+streamed from the Zybo over the UART and plotted by \code{sw/host/plot\_uart.py}. The filter converges
+within about 80\,ms and removes 16.6\,dB of noise.}
 \label{fig:lms}
 \end{figure}
 
@@ -74,43 +74,72 @@ the step size.
 
 \begin{table}[H]
 \centering\small
-\begin{tabular}{@{}ll@{}}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.42\linewidth}@{}}
 \toprule
 Measurement (50\,MHz, 4{,}096 LMS samples) & Value \\
 \midrule
-board tests passed & \todo{x / 10} \\
-LMS on the SIMD processor: cycles, cycles/sample & \todo{} \\
-LMS on the SIMD processor: time & \todo{\si{\micro\second}} \\
-LMS on the ARM alone (667\,MHz, same algorithm in C) & \todo{\si{\micro\second}} \\
-ARM time / SIMD time & \todo{} \\
-DMA bandwidth (32\,KB in + 32\,KB out) & \todo{MB/s} \\
-noise removed & \todo{dB} \\
+board tests passed & 10 / 10 \\
+LMS output identical to the C version on the ARM & 4{,}096 of 4{,}096 samples \\
+LMS on the SIMD processor: cycles (incl.\ DMA) & 128{,}069 = 31.3 per sample \\
+LMS on the SIMD processor: time & 2{,}561\,\si{\micro\second} (2{,}563 incl.\ driver) \\
+LMS on the ARM alone (650\,MHz, same algorithm in C, \code{-O2}) & 2{,}470\,\si{\micro\second} $\approx$ 392 CPU cycles per sample \\
+ARM time / SIMD time & 0.96 \\
+cycles per sample, ARM / SIMD & 12.5 \\
+DMA bandwidth (32\,KB in + 32\,KB out) & 120.9\,MB/s (2.4 bytes per clock) \\
+ARM \code{memcpy} of 32\,KB, for reference & 29\,\si{\micro\second} \\
+noise power before $\to$ after & $-14.0 \to -30.6$\,dB (16.6\,dB removed) \\
+other kernels (cycles) & vector add 4{,}096: 14{,}430; dot product 256: 538; matmul: 406 \\
 \bottomrule
-\end{tabular}
-\caption{Results measured on the Zybo Z7-10.}
+\end{tabularx}
+\caption{Results measured on the Zybo (\code{results/lms/board\_log.txt}).}
 \label{tab:board}
 \end{table}
 
-\paragraph{Interpreting the comparison with the ARM.} The ARM runs at 667\,MHz, more than thirteen times
-the processor's 50\,MHz. For an 8-tap filter with a serial dependency chain, wall-clock speed-up over the
-ARM is therefore not expected; the meaningful measures are the cycles per sample, the fact that the ARM is
-free while the processor works, and the scaling with filter length and lane count, where the processor
-does $N$ multiply-adds per instruction. \todo{one or two sentences on the measured numbers.}
+The board figures agree with simulation: 31.3 cycles per sample on the board against 31.2 for the
+1{,}024-sample simulation including DMA, and the 4{,}096-element vector addition takes four times the
+1{,}024-element simulated count. The SIMD timing measured with the ARM's global timer (2{,}563\,\si{\micro\second})
+is within 2\,\si{\micro\second} of the processor's own cycle counter, the difference being the driver's start-up and
+interrupt handling.
+
+\paragraph{Interpreting the comparison with the ARM.} The ARM runs at 650\,MHz, thirteen times the
+processor's 50\,MHz, and with \code{-O2} it completes the same 4{,}096-sample LMS in 2{,}470\,\si{\micro\second}, so
+the two take about the same wall-clock time (ratio 0.96). Per clock cycle the SIMD processor does the
+work in 12.5 times fewer cycles (31 against 392 per sample), because each \code{VDOT} and \code{VSMUL}
+handles all eight taps at once, and the ARM is free for other work while it runs. Two changes would put
+the processor clearly ahead: running at the 72\,MHz the out-of-context build reaches, and operand
+forwarding, which would remove most of the 20 waiting cycles per sample (\cref{sec:limits}). Longer
+filters favour the processor further, since its cost per sample grows with $L/N$ rather than $L$.
 
 \subsection{Scaling with the number of lanes}
 
+The lane count $N$ is a single parameter. \Cref{tab:sweep} shows \code{simd\_top} built on its own with 4,
+8 and 16 lanes, all from the same RTL and against the same 100\,MHz target.
+
 \begin{table}[H]
 \centering\small
-\begin{tabular}{@{}rrrrrr@{}}
+\begin{tabular}{@{}rrrrrrrr@{}}
 \toprule
-$N$ & LUT & FF & BRAM36 & DSP & est.\ $f_{\max}$ \\
+$N$ & LUT & of which lanes & FF & DSP & BRAM & est.\ $f_{\max}$ & peak MAC/s \\
 \midrule
-4 & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
-8 & 8{,}077 & 4{,}612 & 9 & 9 & 72\,MHz \\
-16 & \todo{} & \todo{} & \todo{} & \todo{} & \todo{} \\
+4  & 5{,}683 (32\,\%)  & 3{,}923  & 3{,}257 & 5  & 9 & 74.5\,MHz & $0.30\times10^9$ \\
+8  & 8{,}072 (46\,\%)  & 6{,}063  & 4{,}659 & 9  & 9 & 72.3\,MHz & $0.58\times10^9$ \\
+16 & 12{,}514 (71\,\%) & 10{,}721 & 7{,}087 & 17 & 9 & 73.9\,MHz & $1.18\times10^9$ \\
 \bottomrule
 \end{tabular}
-\caption{\code{simd\_top} built out of context for different lane counts (\code{hw/build\_ooc.tcl}).
-Peak arithmetic rate is $N$ multiply-adds per clock. \todo{run with LANES = 4 and 16.}}
+\caption{\code{simd\_top} out of context for different lane counts (\code{hw/build\_ooc.tcl}, routed,
+xc7z010). ``Lanes'' is the vector datapath (\code{simd\_vdp}: PEs, vector registers, shuffle network,
+reduction tree). BRAM in 36-Kb tiles; at $N=16$ the 16 DMEM banks map to one 18-Kb block each.
+Peak MAC/s $= N \times f_{\max}$.}
 \label{tab:sweep}
 \end{table}
+
+Three observations follow. First, cost grows almost linearly: each lane adds about 570 LUTs, 320
+flip-flops and one DSP slice, while the rest of the processor (control unit, scalar unit, register block
+and DMA engine) stays at about 1{,}800--2{,}000 LUTs whatever $N$ is. Second, the clock does not drop as lanes are added: the estimated
+$f_{\max}$ stays between 72 and 75\,MHz, because in all three builds the critical path lies in the
+control unit (decode, scalar register read, loop counter, next-PC and the Instruction Memory address),
+not in the lanes, so peak throughput doubles with each doubling of $N$. Third, memory does not limit
+scaling: the Local Data Memory keeps its 16{,}384 elements and is simply split into more, narrower
+banks. The 16-lane processor still fits the small Zynq-7010 with 29\,\% of the LUTs left for the
+interconnect; the remaining limit is that the LMS loop is dependency-bound, so a longer filter (or
+forwarding) is needed to turn the extra lanes into a proportional speed-up for that application.

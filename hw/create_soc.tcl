@@ -1,7 +1,7 @@
 # =============================================================================
 # create_soc.tcl - build the whole Zynq SoC with the SIMD processor, from scratch
 #
-#   Zynq PS7 (Zybo Z7-10 preset)
+#   Zynq PS7 (board preset: original Zybo by default, see BOARD)
 #     M_AXI_GP0 --> SmartConnect --> simd_top/s_axil   (registers, program)  0x43C0_0000, 8 KB
 #     S_AXI_HP0 <-- SmartConnect <-- simd_top/m_axi    (DMA to DDR, 64-bit)
 #     IRQ_F2P   <-- simd_top/irq
@@ -15,6 +15,7 @@
 # Run from the Vivado Tcl console (no project needs to be open):
 #     source D:/University/Semester-7/EN4021-Advanced-Digital-Systems/SIMD_processor/hw/create_soc.tcl
 # Optional before sourcing:  set FCLK_MHZ 50   (default 50)
+#                            set BOARD zybo    (default; or zybo-z7-10)
 #                            set BUILD 0       (stop after the block design, no bitstream)
 # Takes about 15-25 minutes. The project goes to Vivado/simd_soc/ (not in Git).
 # =============================================================================
@@ -39,13 +40,27 @@ proc need {what objs} {
 
 # ------------------------------------------------------------------ project
 close_project -quiet
+# Board files copied by hand into <Vivado>/data/boards are not searched by default
+# (only the Board Store in AppData is). Add that folder to the search path.
+set extra_boards [file join $::env(XILINX_VIVADO) data boards]
+if {[file isdirectory $extra_boards]} {
+  set_param board.repoPaths [lsort -unique [concat [get_param board.repoPaths] [list $extra_boards]]]
+}
 create_project simd_soc $proj_dir -part xc7z010clg400-1 -force
-set bp [lindex [lsort -dictionary [get_board_parts -quiet *zybo-z7-10*]] end]
+# Which board? The lab board is the ORIGINAL Zybo (VGA port, 50 MHz PS clock, DDR3).
+# The Zybo Z7-10 has a 33.33 MHz PS clock and DDR3L: using its preset on the
+# original Zybo runs every PS clock 1.5x too fast (CPU, DDR, UART) and the ARM hangs.
+#   set BOARD zybo        (default, original Zybo)
+#   set BOARD zybo-z7-10  (Zybo Z7-10)
+if {![info exists BOARD]} { set BOARD zybo }
+set bp [lindex [lsort -dictionary [get_board_parts -quiet "*:${BOARD}:*"]] end]
 if {$bp ne ""} {
   set_property board_part $bp [current_project]
   puts "board: $bp"
 } else {
-  puts "WARNING: Zybo Z7-10 board files not found - the PS7 board preset cannot be applied."
+  puts "Zybo board parts Vivado can see: [get_board_parts -quiet *zybo*]"
+  puts "board repository paths: [get_param board.repoPaths]"
+  error "board files for '$BOARD' not found - the PS7 preset (clocks, DDR, MIO) would be wrong"
 }
 
 add_files -norecurse [list \

@@ -2,7 +2,7 @@
  * simd.c - bare-metal driver for the EN4021 SIMD processor. See simd.h.
  *
  * Uses only the standalone BSP basics: xil_io.h (register access),
- * xil_cache.h (flush / invalidate), xtime_l.h (global timer), and for
+ * xil_cache.h (flush / invalidate), xiltimer.h or xtime_l.h (global timer), and for
  * interrupt mode xscugic.h + xil_exception.h.
  */
 #include "simd.h"
@@ -10,7 +10,11 @@
 #include <stdio.h>
 #include "xil_io.h"
 #include "xil_cache.h"
-#include "xtime_l.h"
+#ifdef SDT
+#include "xiltimer.h"   /* Vitis 2023.2+ (SDT): XTime, XTime_GetTime, COUNTS_PER_SECOND */
+#else
+#include "xtime_l.h"    /* classic flow */
+#endif
 #include "xparameters.h"
 #include "xscugic.h"
 #include "xil_exception.h"
@@ -26,8 +30,19 @@ void     simd_write(uint32_t off, uint32_t v) { Xil_Out32(SIMD_BASE + off, v); }
 
 uint32_t simd_hw_params(void) { return simd_read(SIMD_HW_PARAMS); }
 
+/* The ARM global timer (used by simd_now) is only started by the FSBL or by the
+ * first sleep() call. When the board is initialised by ps7_init over JTAG it is
+ * still stopped, so start it here if needed (without clearing the count). */
+#define GTIMER_CTRL 0xF8F00208u
+static void start_global_timer(void)
+{
+    if ((Xil_In32(GTIMER_CTRL) & 1u) == 0)
+        Xil_Out32(GTIMER_CTRL, 1u);
+}
+
 int simd_init(void)
 {
+    start_global_timer();
     simd_write(SIMD_CTRL, SIMD_CTRL_RESET);                 /* soft reset */
     simd_write(SIMD_STATUS, SIMD_ST_DONE | SIMD_ST_ERROR | SIMD_ST_SAT);
     return (simd_hw_params() == 0x0A0E1008u) ? 0 : -1;      /* N=8 W=16 DMEM 2^14 IMEM 2^10 */
@@ -141,5 +156,6 @@ uint64_t simd_now(void)
 
 double simd_ticks_to_us(uint64_t ticks)
 {
-    return (double)ticks * 1.0e6 / (double)COUNTS_PER_SECOND;
+    /* brackets matter: the BSP defines COUNTS_PER_SECOND as "FREQ/2" without them */
+    return (double)ticks * 1.0e6 / (double)(COUNTS_PER_SECOND);
 }

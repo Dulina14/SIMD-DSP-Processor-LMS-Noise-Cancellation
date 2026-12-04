@@ -1,8 +1,7 @@
 % =============================================================================
 %  EN4021 Advanced Digital Systems - SIMD processor project report
 %  Build:  latexmk -pdf main.tex      (or pdflatex main.tex twice)
-%  Items still to fill in after the board run are marked with \todo{...}
-%  (yellow boxes in the PDF). Search for "\todo" to find them.
+%  \todo{...} marks an item still to be filled in (yellow box in the PDF); none remain.
 % =============================================================================
 \documentclass[11pt,a4paper]{article}
 
@@ -96,10 +95,12 @@ bit-exact Python reference models, constrained-random instruction streams, mutat
 full-system simulation in which 13 assembly programs run through the real DMA engine against a strict
 AXI memory model with no protocol violations. Static timing analysis exposed a 17-level critical path
 through the decode stage; adding a register-read pipeline stage raised the estimated maximum clock from
-about 65\,MHz to 72\,MHz at no throughput cost. The complete SoC meets timing at 50\,MHz on the Zybo Z7-10
-using 56\,\% of the LUTs, 9 block RAMs and 9 DSP slices. In simulation the noise canceller removes about
-17\,dB of noise and processes a sample every 29 clock cycles, of which 20 are data-dependency stalls,
-which identifies operand forwarding as the main future improvement.
+about 65\,MHz to 72\,MHz at no throughput cost. The complete SoC meets timing at 50\,MHz on a Digilent Zybo
+using 56\,\% of the LUTs, 9 block RAMs and 9 DSP slices. On the board all ten hardware tests pass; the
+noise canceller removes 16.6\,dB of noise with output identical, sample for sample, to the same algorithm
+in C on the ARM, and needs 31 clock cycles per sample including DMA against 392 on the ARM, so the 50\,MHz
+processor matches the 650\,MHz ARM in wall-clock time. Of the 29 cycles per sample spent in the loop, 20
+are data-dependency stalls, which identifies operand forwarding as the main future improvement.
 \end{abstract}
 
 \tableofcontents
@@ -124,7 +125,7 @@ which identifies operand forwarding as the main future improvement.
 \bibitem{ug479} AMD/Xilinx, \emph{7 Series DSP48E1 Slice User Guide} (UG479).
 \bibitem{ug585} AMD/Xilinx, \emph{Zynq-7000 SoC Technical Reference Manual} (UG585).
 \bibitem{axi} Arm Ltd., \emph{AMBA AXI and ACE Protocol Specification} (IHI 0022).
-\bibitem{zybo} Digilent, \emph{Zybo Z7 Reference Manual}.
+\bibitem{zybo} Digilent, \emph{ZYBO FPGA Board Reference Manual}, rev.\ B.
 \bibitem{forencich} A.~Forencich, \emph{verilog-axi} and \emph{verilog-axis}, \url{https://github.com/alexforencich}.
 \end{thebibliography}
 

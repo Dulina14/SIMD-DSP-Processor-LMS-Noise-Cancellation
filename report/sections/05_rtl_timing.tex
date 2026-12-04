@@ -49,8 +49,8 @@ total & 2{,}252 & \\
  & LUT & FF & BRAM36 & DSP48E1 \\
 \midrule
 vector datapath alone (synthesis) & 4{,}204 & 1{,}796 & 0 & 8 \\
-\code{simd\_top}, out of context (routed) & 8{,}077 & 4{,}612 & 9 & 9 \\
-complete SoC incl.\ interconnect (routed) & 9{,}861 & 6{,}284 & 9 & 9 \\
+\code{simd\_top}, out of context (routed) & 8{,}072 & 4{,}659 & 9 & 9 \\
+complete SoC incl.\ interconnect (routed) & 9{,}859 & 6{,}284 & 9 & 9 \\
 \quad share of the Zynq-7010 & 56\,\% & 18\,\% & 15\,\% & 11\,\% \\
 \bottomrule
 \end{tabular}
@@ -100,7 +100,7 @@ Throughput is unchanged: the LMS program takes 30{,}304 cycles instead of 30{,}3
   extra y ticks={10,20}, extra y tick style={grid=major, grid style={dashed, red}},
   extra y tick labels={},
   enlarge x limits=0.3, ylabel style={font=\small}, tick label style={font=\small}]
-  \addplot coordinates {(v1,15.2) (v2,13.8) (SoC 50 MHz,18.7)};
+  \addplot coordinates {(v1,15.2) (v2,13.8) (SoC 50 MHz,19.4)};
 \end{axis}
 \end{tikzpicture}
 \caption{Critical-path delay. Dashed lines: the 10\,ns (100\,MHz) and 20\,ns (50\,MHz) clock periods.
@@ -116,8 +116,8 @@ the tools stop optimising once the 20\,ns target is met.}
 Build & Target & WNS & Est.\ $f_{\max}$ & Critical path \\
 \midrule
 v1, \code{simd\_top} OOC & 100\,MHz & $-5.52$\,ns & 65\,MHz & IMEM $\to$ decode $\to$ reg read $\to$ address checks $\to$ issue \\
-v2, \code{simd\_top} OOC & 100\,MHz & $-3.84$\,ns & 72\,MHz & RR reg read $\to$ LOOP-count bypass $\to$ next PC $\to$ IMEM address \\
-v2, full SoC & 50\,MHz & $+1.30$\,ns & -- & same path; \textbf{timing met} \\
+v2, \code{simd\_top} OOC & 100\,MHz & $-3.83$\,ns & 72\,MHz & RR reg read $\to$ LOOP-count bypass $\to$ next PC $\to$ IMEM address \\
+v2, full SoC & 50\,MHz & $+0.64$\,ns & -- & same path; \textbf{timing met} \\
 \bottomrule
 \end{tabularx}
 \caption{Timing results (Vivado 2026.1, xc7z010clg400-1, routed).}
@@ -128,8 +128,8 @@ scalar register read, the loop-count comparison for a \code{LOOP} that RR is abo
 multiplexer and into the Instruction Memory address. This bypass exists only for one-instruction loop
 bodies. Replacing it with a one-cycle stall when such a loop is entered (the body would then see the
 pushed stack entry normally) removes the path at the cost of one cycle per loop \emph{entry}, not per
-iteration; this is the next planned optimisation. \todo{if done: add the v3 row (WNS, $f_{\max}$).}
+iteration; this is the next planned optimisation.
 
-\paragraph{Clock choice.} The board runs at 50\,MHz (FCLK\_CLK0), which leaves 1.3\,ns of slack in the
+\paragraph{Clock choice.} The board runs at 50\,MHz (FCLK\_CLK0), which leaves 0.64\,ns of slack in the
 routed SoC. At this clock the processor executes up to 50 million instructions per second, or 400 million
 16-bit operations per second across the eight lanes.

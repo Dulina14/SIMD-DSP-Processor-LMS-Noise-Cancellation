@@ -315,6 +315,7 @@ static void stream_lms_demo(void)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);            /* send every character at once */
     printf("\r\n==== EN4021 SIMD processor: board test (%.0f MHz) ====\r\n", SIMD_CLK_MHZ);
     if (simd_init() != 0)
         printf("  WARNING: HW_PARAMS = 0x%08lX, expected 0x0A0E1008\r\n", (unsigned long)simd_hw_params());

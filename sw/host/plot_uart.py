@@ -29,13 +29,19 @@ def read_lines(args):
                 yield line.rstrip('\r\n')
         return
     import serial                                    # pyserial
-    port = serial.Serial(args[0], 115200, timeout=60)
-    print(f'listening on {args[0]} at 115200 baud: reset or run the board app now ...')
+    import time
+    port = serial.Serial(args[0], 115200, timeout=1)
+    print(f'listening on {args[0]} at 115200 baud: run the board app now (waits up to 10 min, Ctrl+C to stop) ...')
+    started, last = False, time.time()
     while True:
         raw = port.readline()
         if not raw:
-            print('timeout: nothing received for 60 s')
-            return
+            limit = 20 if started else 600         # 20 s gap once data flows, 10 min before
+            if time.time() - last > limit:
+                print(f'timeout: nothing received for {limit} s')
+                return
+            continue
+        started, last = True, time.time()
         line = raw.decode(errors='replace').rstrip('\r\n')
         yield line
         if line.startswith('END_LMS'):

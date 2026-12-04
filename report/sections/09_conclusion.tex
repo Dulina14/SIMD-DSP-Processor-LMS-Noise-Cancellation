@@ -37,5 +37,7 @@ The verification combined bit-exact reference models, constrained-random instruc
 testing and an AXI protocol checker, and found real problems in both the design and the testbenches.
 Static timing analysis located a critical path through the decode stage; a register-read pipeline stage
 raised the estimated maximum clock from 65 to 72\,MHz without changing the cycle count, and the complete
-SoC meets timing at 50\,MHz. Measuring where the cycles go showed that the LMS loop is limited by its
+SoC meets timing at 50\,MHz. On the Zybo board all ten tests pass, the noise canceller removes
+16.6\,dB of noise with output identical to the ARM's C version, and the 50\,MHz processor completes the
+LMS job in the same time as the 650\,MHz ARM while using 12.5 times fewer clock cycles. Measuring where the cycles go showed that the LMS loop is limited by its
 dependency chain rather than by the arithmetic, which makes operand forwarding the most valuable next step.

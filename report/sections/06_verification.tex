@@ -108,4 +108,25 @@ The board application (\cref{sec:soc}) repeats the important checks on the hardw
 HW\_PARAMS, \code{isa\_test}, an exception, vector add, dot product, matrix multiply, LMS (bit-exact
 against the same algorithm in C on the ARM), DMA bandwidth, the effect of omitting a cache invalidate, and
 interrupt-driven completion. The C LMS was itself checked against the RTL-verified output (1{,}024 of
-1{,}024 samples identical). \todo{board result: X of 10 tests passed.}
+1{,}024 samples identical). On the board all ten tests pass (\cref{tab:board}).
+
+\paragraph{Problems found during board bring-up.} None of these were in the processor's RTL, but each
+stopped the board from working and is worth recording:
+\begin{itemize}
+  \item \textbf{Wrong board preset.} The SoC was first built with the Zybo Z7-10 preset, while the lab
+        board is the original Zybo. The two use the same Zynq-7010 but a different PS input clock
+        (33.3 against 50\,MHz) and different DDR. With the wrong preset every PS clock ran 1.5 times too
+        fast; the ARM froze as soon as it ran from DDR, the debugger reported \emph{APB AP transaction
+        error}, and nothing appeared on the UART. Rebuilding with the Zybo preset fixed it;
+        \code{create\_soc.tcl} now selects the board explicitly and stops if the board files are missing.
+  \item \textbf{Timer library configuration.} With the Zybo preset the PS has an extra triple timer
+        counter, and Vitis 2026.1 then stores the xiltimer ``sleep timer'' option in a form its own CMake
+        logic does not recognise, so the global-timer code was compiled empty and the FSBL failed to link.
+        Setting the option to plain \code{Default} fixed it.
+  \item \textbf{Timer not running, and a macro without brackets.} Launched over JTAG without the FSBL,
+        the ARM global timer was never started, so all ARM timings read zero; the driver now starts it.
+        The BSP defines \code{COUNTS\_PER\_SECOND} as \code{FREQ/2} without brackets, so dividing by it
+        divided by \code{FREQ} and then by 2, making times four times too small. The check that exposed
+        it was simple: the SIMD time measured by the ARM came out shorter than the processor's own cycle
+        count.
+\end{itemize}
