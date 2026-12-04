@@ -124,7 +124,8 @@ also open `hw/build/simd_soc.xpr` to see how far it got, and continue by hand fr
    and keep *Apply Board Preset* ticked.
 5. **Double-click the ZYNQ block** and change these settings:
    - *PS-PL Configuration → AXI Non Secure Enablement → GP Master AXI Interface*: tick **M AXI GP0**
-     (usually already on).
+     (usually already on). **Don't** tick *S AXI GP0* under *GP Slave AXI Interface*. That is a different,
+     32-bit port, and Connection Automation would wire the DMA to it as well as to HP0.
    - *PS-PL Configuration → HP Slave AXI Interface*: tick **S AXI HP0**, and set its data width to **64**.
    - *Clock Configuration → PL Fabric Clocks*: **FCLK_CLK0** ticked, requested frequency **50** MHz.
    - *Interrupts*: tick **Fabric Interrupts**, then **PL-PS Interrupt Ports → IRQ_F2P[15:0]**.
@@ -149,7 +150,8 @@ also open `hw/build/simd_soc.xpr` to see how far it got, and continue by hand fr
     Then right-click **`simd_soc_wrapper` → Set as Top**, and check that it is the **bold** entry in Design
     Sources. If `simd_top` is still the top, Vivado builds the processor on its own, as if every AXI
     signal were an FPGA pin, and placement fails with *"362 I/O ports ... only 230 available"*.
-11. **Generate Bitstream.** Answer Yes to running synthesis and implementation.
+11. **Generate Bitstream.** Answer Yes to running synthesis and implementation. In the *Launch Runs*
+    dialog set **Number of jobs = 2** on a 16 GB PC, and close Vitis and browsers while it builds.
 12. **File → Export → Export Hardware** → **Include bitstream** → save as `hw/simd_soc.xsa`.
 
 ### A4. Check the hardware before moving on
@@ -332,6 +334,8 @@ Use this if the demo has to run without Vitis.
 | Add Module doesn't list `simd_top` | Not all `rtl/src` files are in the project, or `simd_top.v` isn't there. Add them and wait for the compile order to update. |
 | Synthesis error in an `.sv` file | Check that the file type of the `.sv` files is *SystemVerilog* (Source File Properties). |
 | Place: *"IO Placement failed due to overutilization ... 362 I/O ports"*, `clk_IBUF_BUFG is not placed` | The wrong top level: `simd_top` was built on its own instead of the block design. Sources → right-click `simd_soc_wrapper` → **Set as Top** (create the wrapper first if it's missing, step 10), then Generate Bitstream again. |
+| Many IP runs fail (`..._processing_system7_0_..._synth_1`, `..._xbar_...`, `..._auto_pc_...`); their `runme.log` says *"The application has run out of memory"* | Too many synthesis processes ran in parallel. Close other programs. Right-click `simd_soc.bd` → **Reset Output Products**, then **Generate Output Products** → *Synthesis Options:* **Global** (one synthesis run instead of one per IP). Run again with **jobs = 2**. Each failed run's log is in `<project>.runs/<run name>/runme.log`. |
+| The interconnect in front of HP0 has an `xbar` and `auto_ds`, or two master ports | The DMA is also wired to `S_AXI_GP0`. Untick *S AXI GP0* in the Zynq settings, set the interconnect to 1 master interface, and keep only `M00_AXI → S_AXI_HP0`. |
 | Warnings `[PSU-1]`…`[PSU-4]`: *DQS_TO_CLK_DELAY has negative value* | Harmless. These are the DDR trace delays from the Zybo board preset. Ignore them. |
 | WNS is negative (timing failed) | Lower the clock to 40 MHz in three places: `set FCLK_MHZ 40` before running the script (or in the ZYNQ dialog), `FREQ_HZ 40000000` in `rtl/src/simd_top.v`, and `SIMD_CLK_MHZ 40.0` in `sw/apps/simd_demo.c`. Rebuild everything. |
 | An error that mentions a path, or a file that can't be found | There is a space in the path. Move the repository to `C:\work\simd`. |

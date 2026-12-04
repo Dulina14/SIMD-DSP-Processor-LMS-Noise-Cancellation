@@ -145,6 +145,9 @@ save_bd_design
 
 # HDL wrapper = the top level of the FPGA design
 set bd_file [get_files simd_soc.bd]
+# "Global" synthesis: the whole design in one synthesis run, instead of one run
+# per IP in parallel (that ran a 16 GB PC out of memory)
+set_property synth_checkpoint_mode None $bd_file
 add_files -norecurse [make_wrapper -files $bd_file -top]
 set_property top simd_soc_wrapper [current_fileset]
 update_compile_order -fileset sources_1
@@ -155,7 +158,8 @@ if {!$BUILD} {
 }
 
 # ------------------------------------------------------------- build + export
-launch_runs impl_1 -to_step write_bitstream -jobs 4
+# 2 parallel jobs: each IP synthesis run needs 1-2 GB, and more jobs ran a 16 GB PC out of memory
+launch_runs impl_1 -to_step write_bitstream -jobs 2
 if {[llength [info commands wait_on_runs]]} { wait_on_runs impl_1 } else { wait_on_run impl_1 }
 
 if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} {
