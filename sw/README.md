@@ -15,6 +15,8 @@ python tools/asm.py sw/asm/lms_anc.s -o sw/asm/build/lms_anc
 
 ## Running on the Zybo Z7-10 (Vitis 2026.1)
 
+> **Full guide (hardware + software together, Vivado/Vitis 2025): [hw/README.md](../hw/README.md).** The short version below covers only the Vitis part.
+
 1. **Platform:** File → New Component → Platform. Select the `.xsa` exported from the block design (with bitstream), OS *standalone*, processor *ps7_cortexa9_0*. Build it.
 2. **Application:** File → New Component → Application, name `simd_demo`, on that platform, starting from *Empty Application (C)*.
 3. **Sources:** import into the application's `src/`:

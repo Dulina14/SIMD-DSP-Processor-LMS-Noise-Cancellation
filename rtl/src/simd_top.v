@@ -23,8 +23,10 @@ module simd_top #(
   parameter integer IMEM_AW        = 10,
   parameter integer M_AXI_ID_WIDTH = 1
 )(
+  // FREQ_HZ must equal FCLK_CLK0 in the block design (hw/create_soc.tcl),
+  // otherwise Validate Design reports a FREQ_HZ mismatch on s_axil / m_axi.
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi, ASSOCIATED_RESET rstn, FREQ_HZ 100000000" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi, ASSOCIATED_RESET rstn, FREQ_HZ 50000000" *)
   input  wire        clk,
   (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rstn RST" *)
   (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)

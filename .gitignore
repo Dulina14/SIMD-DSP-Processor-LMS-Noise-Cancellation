@@ -25,6 +25,7 @@ SIMD improved.drawio
 vivado*.backup.*
 _ide/
 .metadata/
+hw/build/
 
 # Simulation
 *.vcd
