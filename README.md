@@ -1,254 +1,213 @@
-# SIMD Processor for DSP Acceleration on the Zybo Z7-10
+# Programmable 8-Lane SIMD Processor on the Zynq-7010
 
-A programmable **8-lane SIMD (Single Instruction, Multiple Data) processor** built in the FPGA fabric of a Xilinx Zynq-7010, working alongside the on-chip ARM Cortex-A9. It has its own **41-instruction ISA**, 16-bit fixed-point (Q1.15) arithmetic, and DMA access to main memory. The target application is **adaptive noise cancellation with the LMS algorithm**.
+A programmable **SIMD (single instruction, multiple data) processor** built in the programmable logic of a
+Xilinx Zynq-7010 and controlled by the on-chip ARM Cortex-A9. It has its own **41-instruction ISA**,
+eight processing elements working on 16-bit Q1.15 fixed-point data with 48-bit accumulators, a pipelined
+reduction tree, an 8-bank local data memory, zero-overhead hardware loops, and a DMA engine that the
+program itself drives into DDR. The example application is **LMS adaptive noise cancellation**.
 
-Course project for **EN4021 – Advanced Digital Systems**, Department of Electronic and Telecommunication Engineering, University of Moratuwa (Semester 7, 2026).
+EN4021 Advanced Digital Systems, University of Moratuwa, 2026.
+Author: R. P. D. D. H. Ranaweera (220511N).
 
-> **Project status: design phase.** The architecture and the complete ISA are defined and documented. RTL, verification and the hardware demo are the next steps (see [Status and roadmap](#9-status-and-roadmap)). All performance numbers in this repository are **estimates** until the design is simulated.
-
----
-
-## Contents
-
-1. [What this project is about](#1-what-this-project-is-about)
-2. [Target application: LMS adaptive noise cancellation](#2-target-application-lms-adaptive-noise-cancellation)
-3. [System architecture](#3-system-architecture)
-4. [Instruction set (summary)](#4-instruction-set-summary)
-5. [Example: the noise-canceller program](#5-example-the-noise-canceller-program)
-6. [How the ARM runs a program](#6-how-the-arm-runs-a-program)
-7. [Design decisions and history](#7-design-decisions-and-history)
-8. [Performance estimates](#8-performance-estimates)
-9. [Status and roadmap](#9-status-and-roadmap)
-10. [Repository layout](#10-repository-layout)
-11. [Third-party IP and credits](#11-third-party-ip-and-credits)
-12. [References](#12-references)
+**Status: complete.** RTL verified in simulation (31 of 31 simulations pass) and running on a Digilent
+Zybo board (10 of 10 hardware tests pass). The full write-up is [report/main.pdf](report/main.pdf).
 
 ---
 
-## 1. What this project is about
+## Results at a glance
 
-Many signal-processing algorithms (filters, matrix operations, correlation) spend almost all their time doing the same thing: **multiply two numbers and add the result to a running total**, thousands of times. A normal processor such as the ARM Cortex-A9 does these one after another.
-
-A **SIMD processor** does the same operation on **many numbers at once**. Here, one instruction drives **8 processing elements (PEs)**, so one `VADD` does 8 additions and one `VMAC` does 8 multiply-adds, in a single clock cycle.
-
-**The project brief asks for:**
-
-- An ISA that supports scalar, vector and matrix operations: add, subtract, multiply, scaling, element-wise multiply, dot product, cross product, matrix-vector and matrix-matrix multiply, and transpose.
-- A SIMD array with **two or more PEs**, coupled to the application processor of the SoC.
-- The ARM programs the SIMD instructions (through OCM or AXI-GP) and the input data.
-- Data shared through main memory using **DMA** transfers.
-- **Interrupts** to signal completion or exceptions.
-- Deliverables: synthesizable RTL, verification, the FPGA SoC, a C driver, and an application demo.
-
-**Hardware:** Digilent **Zybo Z7-10**, which holds a Xilinx Zynq-7010. That chip contains a dual-core ARM Cortex-A9 (the *Processing System*, PS) and Artix-7-class FPGA fabric (the *Programmable Logic*, PL), with 80 DSP48E1 slices and 60 36-Kb block RAMs.
+| | |
+|---|---|
+| ISA | 41 instructions, 32-bit, formats R / I / M / B; 16 vector registers (8 x 16 bit), 16 scalar registers (32 bit) |
+| Pipeline | IF - ID - RR - EX1 - EX2 - WB, in order, scoreboard, no forwarding; reduction tree +3 stages |
+| Resources (full SoC, xc7z010) | 9,859 LUT (56 %), 6,284 FF, 9 BRAM36, 9 DSP48E1 |
+| Clock | 50 MHz on the board (timing met, WNS +0.64 ns); processor alone reaches about 72 MHz |
+| LMS noise canceller | 9 instructions per sample; 31.3 cycles per sample including DMA; 16.6 dB of noise removed on the board, output bit-exact with the same algorithm in C on the ARM |
+| vs ARM Cortex-A9 (650 MHz, -O2) | same wall-clock time (ARM / SIMD = 0.96) with 12.5x fewer clock cycles per sample |
+| DMA | 121 MB/s (32 KB in + 32 KB out) |
+| Lane sweep (N = 4 / 8 / 16) | 5.7k / 8.1k / 12.5k LUT, 72-75 MHz for all three: about 570 LUT and 1 DSP per lane |
 
 ---
 
-## 2. Target application: LMS adaptive noise cancellation
-
-The application follows *Review Paper on Noise Cancellation using Adaptive Filters* (Jain & Beniwal, IJERT 2022; see [References](#12-references)).
+## Folder structure
 
 ```
- d(n) = s(n) + noise ──────────────►(+)────────► e(n)  = system output ≈ clean signal s(n)
-                                     ▲ −          │
- u(n) reference noise ─► [ Adaptive FIR filter w ]┘ y(n) = estimate of the noise
-                                     ▲            │
-                                     └── LMS update (uses e(n)) ◄┘
-```
-
-| Signal | Meaning |
-|---|---|
-| d(n) = s(n) + noise | Primary input: wanted signal plus noise |
-| u(n) | Reference noise, related to the noise inside d(n) |
-| y(n) | Filter output, an estimate of the noise |
-| e(n) = d(n) − y(n) | Error, which is also the **cleaned output** |
-
-**For every sample n** (filter length L = 8 taps):
-
-1. Delay line: x(n) = [u(n), u(n−1), …, u(n−7)]
-2. Filter output: y(n) = wᵀ · x(n)
-3. Error: e(n) = d(n) − y(n)
-4. Weight update: w(n+1) = w(n) + 2μ · e(n) · x(n)
-
-**Why SIMD fits:** each sample needs about 33 arithmetic operations. With 8 lanes, **all 8 weights fit in one vector register and all 8 delayed samples in another**, so one sample takes **9 instructions**. Details: [docs/Application_LMS_Noise_Cancellation.md](docs/Application_LMS_Noise_Cancellation.md).
-
----
-
-## 3. System architecture
-
-![SIMD processor architecture](diagrams/SIMD_Processor_Architecture_v2_2.drawio.png)
-
-*Source: [diagrams/SIMD_Processor_Architecture_v2_2.drawio](diagrams/SIMD_Processor_Architecture_v2_2.drawio) (open with [draw.io](https://app.diagrams.net)). Blue = Alex Forencich open-source IP, grey = our custom RTL, white outline = Zynq PS / Xilinx IP.*
-
-### Blocks
-
-| Block | What it does | Built from |
-|---|---|---|
-| **AXI SmartConnect** | Connects the ARM (M_AXI_GP0, AXI-Lite) to the processor's registers and instruction memory | Xilinx IP |
-| **Control / Status Registers** | START, DONE, ERROR, interrupt enable, ARG1–ARG15 (inputs), RESULT0–7 (outputs), cycle counter | Flip-flops |
-| **Instruction Memory** | Holds the program: 1,024 × 32-bit instructions, written by the ARM | 1 BRAM |
-| **Control Unit** | Fetches, decodes and issues instructions; loop counters; stall logic; sends DMA requests; raises the interrupt on HALT or error | Custom logic |
-| **Scalar Register File** | 16 × 32-bit registers (s0–s15; s0 is always 0): addresses, loop counts, single values | Flip-flops / LUT-RAM |
-| **Scalar ALU** | Add, subtract, shift, compare, multiply for scalar instructions | Logic + 1 DSP48E1 |
-| **Vector Register File** | 16 vector registers (v0–v15), each holding 8 elements of 16 bits | Flip-flops / LUT-RAM |
-| **SIMD Lanes (PE 0 … PE 7)** | 8 identical PEs. Each does add / subtract / multiply / multiply-accumulate on its own lane, and each has a 48-bit accumulator. Includes the reduction adder tree that sums across lanes for `VDOT` / `VRSUM` | 1 DSP48E1 per PE + adders |
-| **Local Data Memory** | 16,384 elements (32 KB) of on-chip working memory, split into Buffer A and Buffer B for double buffering | 8 BRAMs (one bank per lane) |
-| **DMA Read / DMA Write** | Copy blocks between DDR and Local Data Memory (`axi_dma_rd`, `axi_dma_wr`, plus `axis_adapter` for width conversion) | Alex Forencich IP |
-| **S_AXI_HP0 → DDR3** | 64-bit high-performance port into the Zynq DDR controller | Zynq PS |
-
-### How data flows
-
-- **Data path:** DDR3 → S_AXI_HP0 → DMA Read → Local Data Memory → (`VLD`) Vector Register File → SIMD Lanes → Vector Register File → (`VST`) Local Data Memory → DMA Write → DDR3.
-- **Control path:** the ARM writes the program into Instruction Memory and the arguments into the ARG registers, then sets START. The Control Unit runs the program. `HALT` sets DONE and sends the interrupt IRQ_F2P to the ARM.
-
-A full explanation of every block, the exact meaning of each term, and where every piece of data lives: [docs/Architecture.md](docs/Architecture.md).
-
----
-
-## 4. Instruction set (summary)
-
-| Feature | Value |
-|---|---|
-| Lanes (N) | 8 (a parameter: any power of 2 from 2 to 16) |
-| Element format | 16-bit signed **Q1.15** (−1.0 to +0.99997), or plain INT16 with shift = 0 |
-| Accumulators | 48 bits per lane, inside each DSP48E1 |
-| Instructions | **41**, all 32 bits, 4 formats (R, I, M, B) |
-| Registers | 16 vector (v0–v15) · 16 scalar (s0–s15) |
-| Memories | 1,024-instruction Instruction Memory · 16,384-element Local Data Memory |
-
-| Group | Instructions |
-|---|---|
-| System and scalar (13) | `NOP` `HALT` `SOUT` `SLI` `SLUI` `SADD` `SSUB` `SMUL` `SADDI` `SSRA` `SSLL` `SLD` `SST` |
-| Control (5) | `BEQ` `BNE` `BLT` `JMP` `LOOP` (zero-overhead hardware loop) |
-| Vector memory (4) | `VLD` `VST` `VLDS` `VSTS` (strided load / store for columns and transpose) |
-| Vector arithmetic (8) | `VADD` `VSUB` `VMUL` `VSADD` `VSMUL` `VBCAST` `VSLIDE` `VPERM` |
-| Multiply-accumulate (6) | `VACLR` `VMAC` `VMSU` `VSMAC` `VEMAC` `VRDACC` |
-| Reduction (2) | `VDOT` `VRSUM` (use the adder tree across lanes) |
-| DMA (3) | `DMARD` `DMAWR` `DMAWAIT` |
-
-Full specification (bit encodings, operation of every instruction, pipeline, hazards, exceptions, register map): **[docs/ISA_Specification.md](docs/ISA_Specification.md)**. A Word copy is in [docs/SIMD_Processor_ISA_Specification.docx](docs/SIMD_Processor_ISA_Specification.docx).
-
----
-
-## 5. Example: the noise-canceller program
-
-The whole LMS noise canceller uses **16 of the 41 instructions**. The inner loop handles one sample in 9 instructions:
-
-```asm
-        LOOP    s4, 9              ; repeat for all n samples, no branch cost
-          SLD    s10, [s5]+        ; u(n): Local Data Memory → s10
-          VSLIDE v2, v2, s10       ; delay line v2 = [u(n) … u(n−7)]
-          VDOT   s11, v1, v2, 15   ; y(n) = wᵀx  (8 multiplies + adder tree)
-          SLD    s12, [s6]+        ; d(n)
-          SSUB   s12, s12, s11     ; e(n) = d(n) − y(n)
-          SST    s12, [s7]+        ; save e(n) (the clean output)
-          SMUL   s14, s12, s13, 15 ; g = 2μ·e(n)
-          VSMUL  v3, v2, s14, 15   ; g·x
-          VADD   v1, v1, v3        ; w = w + g·x   (all 8 weights at once)
-```
-
-The weights stay in **v1** and the delay line in **v2** for the whole run. The complete program, with the DMA transfers: [sw/asm/lms_anc.s](sw/asm/lms_anc.s). Other examples: [vector add](sw/asm/vector_add.s), [dot product](sw/asm/dot_product.s), [8×8 matrix multiply](sw/asm/matmul_8x8.s).
-
----
-
-## 6. How the ARM runs a program
-
-1. The ARM writes the program into Instruction Memory (AXI-Lite window at offset 0x1000).
-2. It places the input data in DDR and flushes the data cache (`Xil_DCacheFlushRange`).
-3. It writes the DDR addresses, sizes and parameters (such as 2μ) into ARG1–ARG15, then sets `CTRL = IRQ_EN | START`.
-4. The processor copies ARG1–ARG15 into s1–s15 and runs. Its own `DMARD` / `DMAWR` instructions move data between DDR and Local Data Memory.
-5. `HALT` sets STATUS.DONE and raises the interrupt. The ARM's interrupt handler invalidates the cache (`Xil_DCacheInvalidateRange`) and reads the results and the CYCLES counter.
-
-Draft register map and helper functions: [sw/driver/simd_regs.h](sw/driver/simd_regs.h).
-
----
-
-## 7. Design decisions and history
-
-The first design (v1, [diagrams/archive/SIMD_Processor_Architecture_v1.png](diagrams/archive/SIMD_Processor_Architecture_v1.png)) was a **fixed-function** INT8 matrix-multiply accelerator computing Y = K·X + A. After review with the lecturer it was redesigned into the **programmable processor** shown above:
-
-| Lecturer feedback / review finding | What changed |
-|---|---|
-| "Remove the accumulator. The SIMD processor itself can add the matrices." | No separate accumulator block. Each lane's running sum is in its DSP48E1. The bias add is an ordinary `VADD` instruction. |
-| "There is no separate thing called a DMA controller." | The DMA engines only move data. The **program** decides what to move (`DMARD` / `DMAWR` / `DMAWAIT`), so tiling a large matrix is just a loop. |
-| The brief asks for a programmable ISA, not a fixed function | Added Instruction Memory, Control Unit, register files and a 41-instruction ISA. |
-| INT8 is too coarse for LMS weights and step size | 16-bit Q1.15 elements with 48-bit accumulators |
-| Four HP ports are not needed (HP0/HP1 and HP2/HP3 share DDR ports) | One 64-bit HP port; AXI reads and writes already run in parallel |
-
-Full reasoning, including smaller corrections: [docs/Design_Decisions.md](docs/Design_Decisions.md).
-
----
-
-## 8. Performance estimates
-
-*These are hand estimates, not measurements. They will be replaced by simulation and hardware results (CYCLES register).*
-
-| Kernel | Estimate |
-|---|---|
-| LMS noise canceller, 8 taps | 9 instructions per sample, about 20–25 cycles per sample in version 1 (no forwarding) → about 4 million samples/s at 100 MHz. 48 kHz audio needs 48,000 samples/s. |
-| 8×8 matrix multiply (512 multiply-adds) | About 120 cycles (the ideal for 8 lanes is 64) |
-| 256-element dot product | 32 × `VMAC` + 1 × `VRSUM`, compared with 256 sequential multiply-adds on one core |
-
----
-
-## 9. Status and roadmap
-
-- [x] Review of the original accelerator concept, and lecturer feedback
-- [x] Revised architecture (block diagram v2 / v2_2)
-- [x] Complete ISA specification (41 instructions, encodings, register map, exceptions)
-- [x] Mapping of the LMS noise canceller onto the ISA
-- [ ] Python golden model (instruction-set simulator) and assembler
-- [ ] RTL: PE, register files, Local Data Memory banks, reduction tree
-- [ ] RTL: Control Unit (fetch, decode, scoreboard, LOOP, DMA issue)
-- [ ] Simulation against the golden model and MATLAB LMS results
-- [ ] Vivado block design on the Zybo Z7-10, timing closure at 100 MHz, resource report
-- [ ] C driver and demo: SIMD processor vs ARM-only LMS noise cancellation
-- [ ] Optimisations (forwarding, lane-count sweep N = 2/4/8/16) and final report
-
----
-
-## 10. Repository layout
-
-```
-.
-├── README.md                        ← this file
-├── diagrams/
-│   ├── SIMD_Processor_Architecture_v2_2.drawio(.png)   ← current architecture
-│   └── archive/                     ← v1 accelerator and first v2 draft
-├── docs/
-│   ├── ISA_Specification.md         ← complete ISA
-│   ├── SIMD_Processor_ISA_Specification.docx
-│   ├── Architecture.md              ← every block, term and data movement explained
-│   ├── Design_Decisions.md          ← v1 → v2, lecturer feedback, corrections
-│   ├── Application_LMS_Noise_Cancellation.md
-│   └── Presentation_Slides.md       ← ISA presentation content
+SIMD_processor/
+├── README.md                  this file
+├── presentation/              SIMD_Processor_Presentation.pptx (with speaker notes)
+├── report/                    final report (LaTeX)
+│   ├── main.pdf               <- the report
+│   ├── main.tex, sections/    sources (build: latexmk -pdf main.tex)
+│   └── figures/
+├── rtl/
+│   ├── src/                   synthesizable RTL (SystemVerilog + Verilog top)
+│   │   ├── simd_pkg.sv          shared types, PE control table vop_ctrl()
+│   │   ├── simd_pe.sv           one lane: DSP48E1-style multiply / MAC, 48-bit acc, round, saturate
+│   │   ├── simd_vrf.sv          vector register file (2R/1W, write-through bypass)
+│   │   ├── simd_redtree.sv      pipelined adder tree for VDOT / VRSUM
+│   │   ├── simd_vdp.sv          vector datapath: VRF + N PEs + shuffle + tree
+│   │   ├── simd_imem.sv         instruction memory, 1,024 x 32
+│   │   ├── simd_lsu.sv          load/store unit + local data memory (N BRAM banks)
+│   │   ├── simd_core.sv         control unit (IF/ID/RR, scoreboard, loops, exceptions) + scalar unit
+│   │   ├── simd_csr.sv          AXI4-Lite register block, IRQ
+│   │   ├── simd_dma.sv          AXI4 DMA engine (64-bit, bursts <= 16, 4 KB split)
+│   │   ├── simd_top.v           top level: csr + core + dma (used in the block design)
+│   │   └── simd_top_stub.v      same ports, fake core (used to bring up the SoC early)
+│   ├── tb/                    self-checking testbenches (print PASS / FAIL)
+│   │   ├── tb_simd_pe.sv        PE: directed + 15,000 random instructions vs a model
+│   │   ├── tb_simd_vdp.sv       vector datapath: 18,000 random vector instructions
+│   │   ├── tb_simd_lsu.sv       load/store unit + DMA port: 54,000 accesses
+│   │   ├── tb_simd_top_stub.sv  register block over AXI-Lite: 771 checks
+│   │   ├── tb_simd_core.sv      whole core running assembly programs (+TEST=<dir>)
+│   │   ├── tb_simd_top.sv       full system over AXI-Lite with the real DMA (+TEST=<dir>, +DMAERR)
+│   │   └── axi_mem_model.sv     DDR model with random delays and an AXI protocol checker
+│   ├── tests/                 test programs: src/*.s + generated <name>/ folders (program,
+│   │                          data, expected results), made by tools/gen_core_tests.py
+│   ├── constraints/           simd_top_ooc.xdc (100 MHz, out-of-context builds)
+│   ├── archive/               version-1 control unit, kept for the timing comparison
+│   └── third_party/           AXI modules from an earlier plan; NOT used by the final design
+├── tools/                     Python tools
+│   ├── run_sims.py            <- runs every simulation and prints a summary
+│   ├── asm.py                 assembler: .s -> .hex / C header / listing
+│   ├── test_asm.py            assembler self-test against the ISA spec encodings
+│   ├── simd_ref.py            bit-exact reference models (Q1.15 rounding, saturation, LMS)
+│   └── gen_core_tests.py      builds rtl/tests/<name>/ with inputs and expected outputs
 ├── sw/
-│   ├── asm/                         ← example programs in the SIMD assembly language
-│   └── driver/simd_regs.h           ← draft ARM-side register map
-└── rtl/
-    ├── README.md                    ← planned RTL modules
-    └── third_party/axis-systolic-array/ext/   ← Alex Forencich AXI / AXIS modules (MIT)
+│   ├── asm/                   example programs in SIMD assembly (lms_anc.s, vector_add.s, ...)
+│   │   └── build/             assembled programs as C headers for the ARM
+│   ├── driver/                bare-metal C driver for the ARM (simd.h, simd.c)
+│   ├── apps/simd_demo.c       board test application (10 tests + LMS demo)
+│   ├── host/plot_uart.py      PC side: captures the board output, plots, writes WAV files
+│   └── README.md              Vitis steps
+├── hw/
+│   ├── create_soc.tcl         builds the whole Zynq SoC, bitstream and .xsa from scratch
+│   ├── simd_soc_bd.tcl        the block design exported as Tcl
+│   ├── simd_soc.xsa           hardware platform for Vitis (includes the bitstream)
+│   └── build_ooc.tcl          processor alone at 100 MHz: timing + resources (lane sweep)
+├── results/
+│   ├── vivado/                utilisation and timing reports (soc/, N4/, N8/, N16/, v1)
+│   └── lms/                   board run: board_log.txt, lms_demo.png, noisy/cleaned/clean .wav
+├── docs/                      ISA specification, architecture and design-decision notes
+└── diagrams/                  draw.io architecture, PE and FSM diagrams
 ```
 
 ---
 
-## 11. Third-party IP and credits
+## Running the simulations
 
-- **Alex Forencich – verilog-axi and verilog-axis** (MIT licence): AXI DMA read/write engines, AXI-Stream width adapter, AXI-Lite register interface, and AXI crossbar / register slices. These are the blue blocks in the diagram. The copies in [rtl/third_party/axis-systolic-array/ext](rtl/third_party/axis-systolic-array/ext) are modified versions (active-low reset, packed descriptor ports) from the *axis-systolic-array* reference project. Original licence headers are kept in every file. See [rtl/third_party/README.md](rtl/third_party/README.md).
-- Architecture, ISA and documentation in this repository: R. P. D. D. H. Ranaweera.
+### Requirements
+
+- **Icarus Verilog 12** (`iverilog`, `vvp`). Windows installer: <https://bleyer.org/icarus/>
+  (tick "add to PATH"); Linux: `sudo apt install iverilog`.
+- **Python 3** (standard library only).
+
+### All simulations with one command
+
+From the repository root:
+
+```
+python tools/run_sims.py
+```
+
+This assembles the test programs, computes their expected results with the reference models, runs the
+four block-level testbenches and then every program on the core alone and on the full system. It takes
+about 30 seconds and ends with:
+
+```
+ 31 of 31 simulations passed
+```
+
+`python tools/run_sims.py --quick` runs a shorter set (10 simulations); `--keep` keeps the logs in
+`rtl/sim_out/`.
+
+### One testbench by hand
+
+Generate the programs first (only needed for `tb_simd_core` and `tb_simd_top`):
+
+```
+python tools/gen_core_tests.py
+cd rtl/tb
+```
+
+| Testbench | Commands |
+|---|---|
+| PE | `iverilog -g2012 -o pe.vvp ../src/simd_pkg.sv ../src/simd_pe.sv tb_simd_pe.sv` <br> `vvp pe.vvp` |
+| Vector datapath | `iverilog -g2012 -o vdp.vvp ../src/simd_pkg.sv ../src/simd_pe.sv ../src/simd_vrf.sv ../src/simd_redtree.sv ../src/simd_vdp.sv tb_simd_vdp.sv` <br> `vvp vdp.vvp` |
+| Load/store unit | `iverilog -g2012 -o lsu.vvp ../src/simd_pkg.sv ../src/simd_lsu.sv tb_simd_lsu.sv` <br> `vvp lsu.vvp` |
+| Register block | `iverilog -g2012 -o stub.vvp ../src/simd_csr.sv ../src/simd_top_stub.v tb_simd_top_stub.sv` <br> `vvp stub.vvp` |
+| Core + a program | `iverilog -g2012 -o core.vvp ../src/simd_pkg.sv ../src/simd_pe.sv ../src/simd_vrf.sv ../src/simd_redtree.sv ../src/simd_vdp.sv ../src/simd_imem.sv ../src/simd_lsu.sv ../src/simd_core.sv tb_simd_core.sv` <br> `vvp core.vvp +TEST=../tests/lms_anc` |
+| Full system + a program | `iverilog -g2012 -o top.vvp ../src/simd_pkg.sv ../src/simd_pe.sv ../src/simd_vrf.sv ../src/simd_redtree.sv ../src/simd_vdp.sv ../src/simd_imem.sv ../src/simd_lsu.sv ../src/simd_core.sv ../src/simd_csr.sv ../src/simd_dma.sv ../src/simd_top.v axi_mem_model.sv tb_simd_top.sv` <br> `vvp top.vvp +TEST=../tests/lms_anc` (add `+DMAERR` to inject a DDR error) |
+
+Icarus Verilog prints many `sorry: constant selects in always_* processes ...` and `Case unique ...
+ignored` notes while compiling. They are limitations of the simulator's messages, not errors, and do not
+affect the results.
+
+Programs available for `+TEST=../tests/<name>`: `vector_add`, `vector_add_4k`, `dot_product`,
+`matmul_8x8`, `lms_anc`, `dma_copy`, `isa_test`, `exc_illegal`, `exc_misaligned`, `exc_range`,
+`exc_loopdepth`, `exc_dma`, `exc_store`. The core and system testbenches print a block like:
+
+```
+ TEST    : ../tests/lms_anc
+ CYCLES  : 31966   INSTRUCTIONS: 9229
+ RESULT  : PASS
+```
+
+### In Vivado (xsim)
+
+1. Add the files from `rtl/src/` needed by the testbench (table above) as design sources and the
+   testbench as a simulation source; set the testbench as top.
+2. For `tb_simd_core` / `tb_simd_top`: run `python tools/gen_core_tests.py` first, then set
+   *Settings > Simulation > Simulation > xsim.simulate.xsim.more_options* to
+   `-testplusarg TEST=<full path>/rtl/tests/lms_anc`, and *xsim.simulate.runtime* to `all`.
+3. Run Behavioral Simulation; the Tcl console ends with PASS or FAIL.
+
+### Assembler self-test
+
+```
+python tools/test_asm.py
+python tools/asm.py sw/asm/lms_anc.s -o sw/asm/build/lms_anc     (assemble one program)
+```
 
 ---
 
-## 12. References
+## Building the hardware (Vivado 2026.1)
 
-1. D. Jain and P. Beniwal, "Review Paper on Noise Cancellation using Adaptive Filters," *International Journal of Engineering Research & Technology (IJERT)*, vol. 11, no. 01, pp. 241–244, Jan. 2022, paper ID IJERTV11IS010103 (CC BY 4.0).
+| What | How (Vivado Tcl console) | Output |
+|---|---|---|
+| Whole SoC, bitstream, `.xsa` | `source <repo>/hw/create_soc.tcl` (about 20 min). Uses the original Zybo board preset; `set BOARD zybo-z7-10` first for a Zybo Z7 | `hw/simd_soc.xsa`, `results/vivado/soc/` |
+| Processor alone, timing + resources | `set LANES 8` then `source <repo>/hw/build_ooc.tcl` (4, 8 or 16 lanes) | `results/vivado/N<lanes>/` |
+
+The board files for the Zybo must be installed in Vivado (`<Vivado>/data/boards` or the Board Store).
+
+## Running on the board (Vitis 2026.1)
+
+Summary (details and troubleshooting in [sw/README.md](sw/README.md)):
+
+1. Platform component from `hw/simd_soc.xsa` (standalone, `ps7_cortexa9_0`).
+2. Application component with `sw/apps/simd_demo.c`, `sw/driver/simd.c`, `sw/driver/simd.h` and
+   `sw/asm/build/*.h`; optimisation `-O2`.
+3. Zybo: JP5 on JTAG, USB to PROG/UART. On the PC: `python sw/host/plot_uart.py COMx`, then Run.
+4. The board prints ten tests and `==== 10 passed, 0 failed ====`; the script saves the plot, the WAV
+   files and the log in `results/lms/`.
+
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [report/main.pdf](report/main.pdf) | Final report: architecture, ISA, microarchitecture, implementation results, verification, board results, LMS application |
+| [docs/ISA_Specification.md](docs/ISA_Specification.md) | Complete ISA: registers, formats, every instruction with encoding and semantics |
+| [docs/Architecture.md](docs/Architecture.md) | Block-by-block description |
+| [docs/Design_Decisions.md](docs/Design_Decisions.md) | How the design moved from a fixed accelerator to a programmable processor |
+| [docs/Application_LMS_Noise_Cancellation.md](docs/Application_LMS_Noise_Cancellation.md) | The LMS algorithm and how it maps onto the ISA |
+| [rtl/README.md](rtl/README.md) | Module list, test status, PE pipeline notes |
+| [sw/README.md](sw/README.md) | Vitis platform / application steps and troubleshooting |
+
+## References
+
+1. D. Jain and P. Beniwal, "Review paper on noise cancellation using adaptive filters," *IJERT*, vol. 11, no. 1, 2022.
 2. B. Widrow and M. E. Hoff, "Adaptive switching circuits," *IRE WESCON Convention Record*, 1960.
-3. A. Forencich, *verilog-axi*: https://github.com/alexforencich/verilog-axi and *verilog-axis*: https://github.com/alexforencich/verilog-axis
-4. AMD/Xilinx, *7 Series DSP48E1 Slice User Guide* (UG479).
-5. AMD/Xilinx, *Zynq-7000 SoC Technical Reference Manual* (UG585).
-6. Digilent, *Zybo Z7 Reference Manual*.
-7. EN4021 Advanced Digital Systems, *ADS Project 2026* brief, University of Moratuwa (course material, not included in this repository).
-
----
-
-**Author:** R. P. D. D. H. Ranaweera (220511N), Department of Electronic and Telecommunication Engineering, University of Moratuwa.
+3. AMD/Xilinx, *7 Series DSP48E1 Slice User Guide* (UG479); *Zynq-7000 SoC Technical Reference Manual* (UG585).
+4. Arm, *AMBA AXI and ACE Protocol Specification* (IHI 0022).
+5. Digilent, *ZYBO FPGA Board Reference Manual*.

@@ -1,6 +1,6 @@
 # RTL
 
-RTL in progress. Modules (SystemVerilog, parameterised by N lanes and W bits):
+All RTL is complete and verified. Modules (SystemVerilog, parameterised by N lanes and W bits):
 
 | Module | Contents |
 |---|---|
@@ -25,8 +25,8 @@ Shared control encodings and the per-PE control bundle are in [src/simd_pkg.sv](
 | `simd_pe` | [src/simd_pe.sv](src/simd_pe.sv) | [tb/tb_simd_pe.sv](tb/tb_simd_pe.sv) | PASS: directed Q1.15 cases + 15,000 random instructions with random bubbles and stalls, checked against a reference model |
 | `simd_vdp` (+ `simd_vrf`, `simd_redtree`) | [src/simd_vdp.sv](src/simd_vdp.sv) | [tb/tb_simd_vdp.sv](tb/tb_simd_vdp.sv) | PASS: 18,000 random vector instructions (all 16 vector ops + VLD/VST) with bubbles and stalls, every VRF write and reduction checked; also passes with N = 2, 4, 16 |
 | `simd_lsu` | [src/simd_lsu.sv](src/simd_lsu.sv) | [tb/tb_simd_lsu.sv](tb/tb_simd_lsu.sv) | PASS: 27,000 loads + 27,000 stores (vector and scalar) with stalls, DMA row reads/writes, DMA and processor sharing data, both ports at once |
-| `simd_core` | [src/simd_core.sv](src/simd_core.sv) | [tb/tb_simd_core.sv](tb/tb_simd_core.sv) | PASS: 10 assembly programs (vector add, dot product, 8x8 matmul + bias, LMS noise canceller bit-exact on 1,024 samples, an ISA test of every other instruction, 5 exception cases) against `tools/simd_ref.py` |
-| `simd_top` (full system) | [src/simd_top.v](src/simd_top.v), [src/simd_dma.sv](src/simd_dma.sv) | [tb/tb_simd_top.sv](tb/tb_simd_top.sv) + [tb/axi_mem_model.sv](tb/axi_mem_model.sv) | PASS: all 11 programs driven over AXI-Lite like the C driver, data through the real DMA into an AXI memory model with random delays that checks every AXI rule (0 violations); buffers across 4 KB boundaries; injected SLVERR gives DMA_ERROR |
+| `simd_core` | [src/simd_core.sv](src/simd_core.sv) | [tb/tb_simd_core.sv](tb/tb_simd_core.sv) | PASS: 13 assembly programs (vector add, vector add across 4 KB boundaries, dot product, 8x8 matmul + bias, LMS noise canceller bit-exact on 1,024 samples, 32 KB DMA copy, an ISA test of every other instruction, 6 exception cases) against `tools/simd_ref.py` |
+| `simd_top` (full system) | [src/simd_top.v](src/simd_top.v), [src/simd_dma.sv](src/simd_dma.sv) | [tb/tb_simd_top.sv](tb/tb_simd_top.sv) + [tb/axi_mem_model.sv](tb/axi_mem_model.sv) | PASS: all 13 programs driven over AXI-Lite like the C driver, data through the real DMA into an AXI memory model with random delays that checks every AXI rule (0 violations); buffers across 4 KB boundaries; injected SLVERR gives DMA_ERROR |
 | `simd_csr` + `simd_top_stub` | [src/simd_csr.sv](src/simd_csr.sv), [src/simd_top_stub.v](src/simd_top_stub.v) | [tb/tb_simd_top_stub.sv](tb/tb_simd_top_stub.sv) | PASS: 771 checks over AXI-Lite with random timing: reset values, RW/RO registers, IMEM window, run + IRQ, W1C, error path, SAT, polling, SOFT_RESET |
 
 `simd_top_stub` has the final `simd_top` ports and the real register block, but a fake core: BUSY for 1,000 clocks after START, then DONE with RESULT0 = ARG1 + ARG2, RESULT1 = 0x57AB0001, RESULT2 = PC_START. ARG15 = 0xDEADBEEF makes it end with ERROR (ERR_CODE 1, ERR_PC = PC_START); ARG14 bit 0 also sets SAT. Its AXI master is idle. For the block design (WP-C stage 2), add `simd_csr.sv` and `simd_top_stub.v` and use Add Module on `simd_top_stub`.
@@ -86,4 +86,6 @@ vvp top.vvp
 
 Vivado (xsim): add `src/simd_pkg.sv` and `src/simd_pe.sv` as design sources and `tb/tb_simd_pe.sv` as a simulation source, set `tb_simd_pe` as top, then run behavioural simulation. The last lines of the log print PASS or FAIL.
 
-Third-party modules used for the AXI side are in [third_party/](third_party/).
+[third_party/](third_party/) holds AXI modules from an earlier plan (Alex Forencich's verilog-axi). They are **not used** by the final design, which has its own DMA engine (`simd_dma.sv`).
+
+To run every testbench at once: `python tools/run_sims.py` from the repository root (see the top-level README).
