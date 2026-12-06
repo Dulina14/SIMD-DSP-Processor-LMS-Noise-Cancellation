@@ -14,14 +14,16 @@
  *   8. dma_copy       DMA bandwidth (32 KB in, 32 KB out)
  *   9. cache lesson   what goes wrong without Xil_DCacheInvalidateRange
  *  10. interrupt      the same run, waiting on IRQ_F2P instead of polling
- * then streams the LMS demo data (noisy / cleaned / clean) over the UART for
- * sw/host/plot_uart.py.
+ * then prints the acceleration summary (ARM alone vs SIMD processor, per
+ * kernel), and streams the LMS demo data (noisy / cleaned / clean) over the
+ * UART for sw/host/plot_uart.py.
  *
  * Files needed in the Vitis application's src/: this file, simd.c, simd.h,
  * and the program headers from sw/asm/build/ (*.h, made by tools/asm.py).
  */
 #include <stdio.h>
 #include <string.h>
+#include "xparameters.h"
 #include "simd.h"
 
 #include "isa_test.h"
@@ -37,6 +39,15 @@
 #define LMS_FS         8000.0          /* sample rate used for the test signal */
 #define VADD_N         4096
 
+/* ARM clock, only for the printed summary */
+#if defined(XPAR_CPU_CORE_CLOCK_FREQ_HZ)
+#define ARM_MHZ        (XPAR_CPU_CORE_CLOCK_FREQ_HZ / 1000000)      /* SDT flow */
+#elif defined(XPAR_CPU_CORTEXA9_0_CPU_CLK_FREQ_HZ)
+#define ARM_MHZ        (XPAR_CPU_CORTEXA9_0_CPU_CLK_FREQ_HZ / 1000000)
+#else
+#define ARM_MHZ        667
+#endif
+
 /* ------------------------------------------------------ shared buffers */
 static int16_t SIMD_ALIGNED va[VADD_N], vb[VADD_N], vc[VADD_N];
 static int16_t SIMD_ALIGNED lu[LMS_N], ld[LMS_N], le[LMS_N];
@@ -44,7 +55,32 @@ static int16_t SIMD_ALIGNED mm[192], my[64];
 static int16_t SIMD_ALIGNED dsrc[16384], ddst[16384];
 
 static int16_t ls[LMS_N], le_ref[LMS_N];
+static int16_t vref[VADD_N], myref[64];
 static int passed = 0, failed = 0;
+
+/* --------------------------------------------- acceleration measurements
+ * For every kernel, three times in microseconds:
+ *   arm_us   the same computation in C on the ARM alone
+ *   core_us  the SIMD processor's own cycle counter (DMA in + compute + DMA
+ *            out), converted at SIMD_CLK_MHZ
+ *   total_us everything the ARM waits for when it uses the SIMD processor:
+ *            program load + cache flush + arguments + run + driver polling +
+ *            cache invalidate                                             */
+typedef struct { const char *name; double arm_us, core_us, total_us; } bench_t;
+static bench_t bench[4];
+static int nbench = 0;
+
+static double us_since(uint64_t t0) { return simd_ticks_to_us(simd_now() - t0); }
+
+static void add_bench(const char *name, double arm_us, uint32_t cycles, double total_us)
+{
+    if (nbench >= 4) return;
+    bench[nbench].name     = name;
+    bench[nbench].arm_us   = arm_us;
+    bench[nbench].core_us  = cycles / SIMD_CLK_MHZ;
+    bench[nbench].total_us = total_us;
+    nbench++;
+}
 
 /* ---------------------------------------------------------- helpers */
 static uint32_t rng = 2026;
@@ -147,10 +183,13 @@ static void test_exception(void)
     report("exception", ok);
 }
 
+static double vadd_total_us;            /* last vadd_once(): program load .. invalidate */
+
 static int vadd_once(int do_invalidate)
 {
-    simd_load_program(prog_vector_add, PROG_VECTOR_ADD_LEN);
     memset(vc, 0, sizeof vc);
+    uint64_t t0 = simd_now();
+    simd_load_program(prog_vector_add, PROG_VECTOR_ADD_LEN);
     simd_flush(va, sizeof va);  simd_flush(vb, sizeof vb);  simd_flush(vc, sizeof vc);
     if (!do_invalidate) {                 /* pull vc (zeros) into the cache on purpose */
         volatile int16_t sink = 0;
@@ -161,6 +200,7 @@ static int vadd_once(int do_invalidate)
     simd_set_arg(3, (uint32_t)vc);  simd_set_arg(4, VADD_N);
     uint32_t st = run_wait();
     if (do_invalidate) simd_invalidate(vc, sizeof vc);
+    vadd_total_us = us_since(t0);
     int bad = 0;
     for (int i = 0; i < VADD_N; i++) if (vc[i] != sat16((int32_t)va[i] + vb[i])) bad++;
     return (st & SIMD_ST_DONE) && !(st & SIMD_ST_ERROR) ? bad : -1;
@@ -169,43 +209,71 @@ static int vadd_once(int do_invalidate)
 static void test_vector_add(void)
 {
     for (int i = 0; i < VADD_N; i++) { va[i] = rnd16(); vb[i] = rnd16(); }
-    int bad = vadd_once(1);
+
+    uint64_t t0 = simd_now();                              /* ARM alone */
+    for (int i = 0; i < VADD_N; i++) vref[i] = (int16_t)sat16((int32_t)va[i] + vb[i]);
+    double arm_us = us_since(t0);
+
+    int bad = vadd_once(1);                                /* SIMD processor */
+    if (bad == 0 && memcmp(vc, vref, sizeof vc) != 0) bad = -1;   /* also uses vref, so -O2 keeps the ARM loop */
     printf("  %d elements, %d wrong, %lu cycles\r\n", VADD_N, bad, (unsigned long)simd_cycles());
+    add_bench("vector_add", arm_us, simd_cycles(), vadd_total_us);
     report("vector_add", bad == 0);
 }
 
 static void test_dot(void)
 {
     for (int i = 0; i < 256; i++) { va[i] = rnd16(); vb[i] = rnd16(); }
+
+    uint64_t t0 = simd_now();                              /* ARM alone */
     int64_t acc = 0;
     for (int i = 0; i < 256; i++) acc += (int64_t)va[i] * vb[i];
     int32_t ref = (int32_t)sat32(rnd(acc, 15));
+    double arm_us = us_since(t0);
+
+    t0 = simd_now();                                       /* SIMD processor */
     simd_load_program(prog_dot_product, PROG_DOT_PRODUCT_LEN);
     simd_flush(va, 512);  simd_flush(vb, 512);
     simd_set_arg(1, (uint32_t)va);  simd_set_arg(2, (uint32_t)vb);  simd_set_arg(4, 256);
     uint32_t st = run_wait();
     int32_t r = (int32_t)simd_result(0);
+    double total_us = us_since(t0);
+
     printf("  RESULT0 = %ld, C = %ld, %lu cycles\r\n", (long)r, (long)ref, (unsigned long)simd_cycles());
+    add_bench("dot_product", arm_us, simd_cycles(), total_us);
     report("dot_product", (st & SIMD_ST_DONE) && r == ref);
+}
+
+static void matmul_arm(void)                 /* Y = K.X + A, the same as matmul_8x8.s */
+{
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++) {
+            int64_t acc = 0;
+            for (int k = 0; k < 8; k++) acc += (int64_t)mm[i * 8 + k] * mm[64 + k * 8 + j];
+            myref[i * 8 + j] = (int16_t)sat16(sat16(rnd(acc, 15)) + mm[128 + i * 8 + j]);
+        }
 }
 
 static void test_matmul(void)
 {
     for (int i = 0; i < 192; i++) mm[i] = (int16_t)(rnd16() / (i < 128 ? 2 : 4));
+
+    uint64_t t0 = simd_now();                              /* ARM alone */
+    matmul_arm();
+    double arm_us = us_since(t0);
+
+    t0 = simd_now();                                       /* SIMD processor */
     simd_load_program(prog_matmul_8x8, PROG_MATMUL_8X8_LEN);
     simd_flush(mm, sizeof mm);  simd_flush(my, sizeof my);
     simd_set_arg(1, (uint32_t)mm);  simd_set_arg(3, (uint32_t)my);
     uint32_t st = run_wait();
     simd_invalidate(my, sizeof my);
+    double total_us = us_since(t0);
+
     int bad = 0;
-    for (int i = 0; i < 8; i++)
-        for (int j = 0; j < 8; j++) {
-            int64_t acc = 0;
-            for (int k = 0; k < 8; k++) acc += (int64_t)mm[i * 8 + k] * mm[64 + k * 8 + j];
-            int32_t y = sat16(sat16(rnd(acc, 15)) + mm[128 + i * 8 + j]);
-            if (my[i * 8 + j] != y) bad++;
-        }
+    for (int i = 0; i < 64; i++) if (my[i] != myref[i]) bad++;
     printf("  64 outputs, %d wrong, %lu cycles\r\n", bad, (unsigned long)simd_cycles());
+    add_bench("matmul_8x8", arm_us, simd_cycles(), total_us);
     report("matmul_8x8", (st & SIMD_ST_DONE) && bad == 0);
 }
 
@@ -240,6 +308,7 @@ static void test_lms(void)
     double arm_us = simd_ticks_to_us(simd_now() - t0);
 
     /* SIMD processor */
+    uint64_t t_all = simd_now();
     simd_load_program(prog_lms_anc, PROG_LMS_ANC_LEN);
     simd_flush(lu, sizeof lu);  simd_flush(ld, sizeof ld);  simd_flush(le, sizeof le);
     simd_set_arg(1, (uint32_t)lu);  simd_set_arg(2, (uint32_t)ld);
@@ -248,6 +317,7 @@ static void test_lms(void)
     uint32_t st = run_wait();
     double simd_wall_us = simd_ticks_to_us(simd_now() - t0);
     simd_invalidate(le, sizeof le);
+    double total_us = us_since(t_all);
 
     int bad = 0;
     for (int k = 0; k < LMS_N; k++) if (le[k] != le_ref[k]) bad++;
@@ -265,6 +335,7 @@ static void test_lms(void)
     printf("  SIMD : %lu cycles = %.2f cycles/sample, %.1f us at %.0f MHz (%.1f us incl. driver)\r\n",
            (unsigned long)cyc, (double)cyc / LMS_N, simd_us, SIMD_CLK_MHZ, simd_wall_us);
     printf("  ARM  : %.1f us  ->  ARM / SIMD time = %.2f\r\n", arm_us, arm_us / simd_us);
+    add_bench("lms_anc", arm_us, cyc, total_us);
     report("lms_anc", (st & SIMD_ST_DONE) && bad == 0);
 }
 
@@ -305,6 +376,30 @@ static void test_irq(void)
     report("interrupt", bad == 0 && simd_irq_count == before + 1);
 }
 
+/* --------------------------------------------- acceleration summary */
+static void print_summary(void)
+{
+    printf("\r\n==== Acceleration: ARM Cortex-A9 alone (%d MHz) vs SIMD processor (%.0f MHz) ====\r\n",
+           (int)ARM_MHZ, SIMD_CLK_MHZ);
+#ifdef __OPTIMIZE__
+    printf("  ARM code compiled with optimisation (-O1 or higher)\r\n");
+#else
+    printf("  ARM code compiled with -O0 (no optimisation): the ARM times are slow, so the\r\n"
+           "  speed-ups are too high. Build with -O2 for the numbers in the report.\r\n");
+#endif
+    printf("  %-12s %11s %11s %9s %11s %9s\r\n",
+           "kernel", "ARM (us)", "SIMD (us)", "speed-up", "total (us)", "speed-up");
+    for (int k = 0; k < nbench; k++) {
+        const bench_t *b = &bench[k];
+        printf("  %-12s %11.1f %11.1f %8.2fx %11.1f %8.2fx\r\n", b->name, b->arm_us,
+               b->core_us,  b->core_us  > 0 ? b->arm_us / b->core_us  : 0.0,
+               b->total_us, b->total_us > 0 ? b->arm_us / b->total_us : 0.0);
+    }
+    printf("  SIMD  = the processor's cycle counter: DMA in + compute + DMA out\r\n");
+    printf("  total = all the ARM waits for: program load + cache flush/invalidate + run + driver\r\n");
+    printf("  speed-up = ARM time / SIMD time (above 1 = the SIMD processor is faster)\r\n");
+}
+
 /* ---------------------------------------------- demo data to the PC */
 static void stream_lms_demo(void)
 {
@@ -331,6 +426,7 @@ int main(void)
     test_irq();
 
     printf("==== %d passed, %d failed ====\r\n", passed, failed);
+    print_summary();
     stream_lms_demo();
     return 0;
 }

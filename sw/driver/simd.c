@@ -10,7 +10,11 @@
 #include <stdio.h>
 #include "xil_io.h"
 #include "xil_cache.h"
-#include "xtime_l.h"
+#ifdef SDT
+#include "xiltimer.h"   /* Vitis 2023.2+ (SDT flow): XTime, XTime_GetTime, COUNTS_PER_SECOND */
+#else
+#include "xtime_l.h"    /* classic flow */
+#endif
 #include "xparameters.h"
 #include "xscugic.h"
 #include "xil_exception.h"
@@ -132,8 +136,19 @@ void simd_flush(const void *p, uint32_t bytes)  { Xil_DCacheFlushRange((INTPTR)p
 void simd_invalidate(void *p, uint32_t bytes)   { Xil_DCacheInvalidateRange((INTPTR)p, bytes); }
 
 /* --------------------------------------------------------------- timing */
+/* The ARM global timer (0xF8F00200) counts at CPU clock / 2. In Vitis 2023.2+
+ * (xiltimer library) nothing starts it except the first sleep()/usleep()
+ * call, so after a JTAG load it reads 0 forever: every time printed as 0.0 us
+ * and simd_wait() could never time out. Switch it on (once) if it is off. */
+#define GTIMER_CONTROL  0xF8F00208u
+
 uint64_t simd_now(void)
 {
+    static int timer_on = 0;
+    if (!timer_on) {
+        if ((Xil_In32(GTIMER_CONTROL) & 1u) == 0) Xil_Out32(GTIMER_CONTROL, 1u);
+        timer_on = 1;
+    }
     XTime t;
     XTime_GetTime(&t);
     return (uint64_t)t;
